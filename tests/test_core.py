@@ -90,3 +90,16 @@ def test_ai_path(tmp_path):
     sub, *_ = tutor.submit(store, FakeAI(), st, task, "def double(x):\n    return x + x")
     assert sub["score"] == 90 and sub["feedback"] == "Хорошо"
     assert "Анализ" in tutor.student_report(store, FakeAI(), st)
+
+
+def test_admin(tmp_path):
+    store = SQLiteStore(str(tmp_path / "adm.db"))
+    a = auth.ensure_admin(store)
+    assert a["role"] == "admin"
+    assert auth.login(store, "admin", auth.DEFAULT_ADMIN_PASSWORD)
+    auth.ensure_admin(store)  # повторный запуск не создаёт дубль
+    assert len(store.find("users", role="admin")) == 1
+    auth.ensure_admin(store, "admin", "FromSecrets123")  # пароль из secrets главный
+    assert auth.login(store, "admin", "FromSecrets123")
+    assert not auth.login(store, "admin", auth.DEFAULT_ADMIN_PASSWORD)
+    assert auth.change_password(store, a["id"], "123") is not None

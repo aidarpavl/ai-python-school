@@ -49,6 +49,39 @@ def register(store, username, password, full_name, role, class_code=None, teache
     return user, None
 
 
+DEFAULT_ADMIN_LOGIN = "admin"
+DEFAULT_ADMIN_PASSWORD = "PyMentor-Admin-2026"
+
+
+def ensure_admin(store, username=None, password=None):
+    """Создаёт администратора при первом запуске.
+    Если пароль задан в secrets (ADMIN_PASSWORD) — он главный и синхронизируется при каждом старте.
+    Если не задан — используется пароль по умолчанию, который администратор меняет в портале."""
+    from_secrets = bool(password)
+    username = (username or DEFAULT_ADMIN_LOGIN).strip().lower()
+    password = password or DEFAULT_ADMIN_PASSWORD
+    found = store.find("users", username=username)
+    if not found:
+        return store.insert("users", {
+            "username": username, "password_hash": hash_password(password),
+            "full_name": "Администратор", "role": "admin", "class_id": None,
+        })
+    admin = found[0]
+    fields = {}
+    if admin.get("role") != "admin":
+        fields["role"] = "admin"
+    if from_secrets and not verify_password(password, admin["password_hash"]):
+        fields["password_hash"] = hash_password(password)
+    return store.update("users", admin["id"], fields) if fields else admin
+
+
+def change_password(store, user_id, new_password):
+    if len(new_password) < 6:
+        return "Пароль — минимум 6 символов."
+    store.update("users", user_id, {"password_hash": hash_password(new_password)})
+    return None
+
+
 def login(store, username, password):
     found = store.find("users", username=username.strip().lower())
     if found and verify_password(password, found[0]["password_hash"]):

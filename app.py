@@ -42,6 +42,15 @@ def get_ai():
 
 store, ai = get_store(), get_ai()
 GITHUB_CFG = secret("github")
+ADMIN_FROM_SECRETS = bool(secret("ADMIN_PASSWORD"))
+
+
+@st.cache_resource
+def init_admin():
+    return auth.ensure_admin(store, secret("ADMIN_USERNAME"), secret("ADMIN_PASSWORD"))
+
+
+init_admin()
 
 
 def refresh_user():
@@ -316,11 +325,14 @@ def teacher_classes(teacher):
 
 
 def pick_class(teacher):
-    classes = store.find("classes", teacher_id=teacher["id"])
+    if teacher["role"] == "admin":
+        classes = store.all("classes")
+    else:
+        classes = store.find("classes", teacher_id=teacher["id"])
     if not classes:
         st.info("Сначала создайте класс в разделе «Классы».")
         return None
-    names = {c["name"]: c for c in classes}
+    names = {f"{c['name']} · {c['join_code']}": c for c in classes}
     return names[st.sidebar.selectbox("Класс", list(names))]
 
 
@@ -521,6 +533,137 @@ def teacher_app(page):
         teacher_student_view(cls)
 
 
+# ---------------- администратор ----------------
+
+def admin_users():
+    st.subheader("👥 Все пользователи")
+    users = store.all("users")
+    classes = {c["id"]: c for c in store.all("classes")}
+    roles = {"admin": "Администратор", "teacher": "Учитель", "student": "Ученик"}
+    role_filter = st.multiselect("Роль", list(roles.values()), default=list(roles.values()))
+    rows = [{"ФИО": u["full_name"], "Логин": u["username"], "Роль": roles.get(u["role"], u["role"]),
+             "Класс": classes.get(u.get("class_id"), {}).get("name", "—"),
+             "Этап": u.get("current_stage", "—") if u["role"] == "student" else "—",
+             "XP": u.get("xp", 0), "Создан": u["created_at"][:10]}
+            for u in users if roles.get(u["role"]) in role_filter]
+    st.dataframe(pd.DataFrame(rows), hide_index=True, width="stretch")
+    c = st.columns(3)
+    c[0].metric("Учителей", sum(u["role"] == "teacher" for u in users))
+    c[1].metric("Учеников", sum(u["role"] == "student" for u in users))
+    c[2].metric("Классов", len(classes))
+
+    others = {f"{u['full_name']} ({u['username']}, {roles.get(u['role'])})": u for u in users if u["role"] != "admin"}
+    if not others:
+        return
+    st.subheader("⚙️ Управление пользователем")
+    user = others[st.selectbox("Пользователь", list(others))]
+    t1, t2, t3 = st.tabs(["🔑 Сбросить пароль", "🔁 Роль и класс", "🗑️ Удалить"])
+    with t1:
+        new_pw = st.text_input("Новый пароль", type="password", key="adm_pw")
+        if st.button("Сбросить пароль"):
+            err = auth.change_password(store, user["id"], new_pw)
+            st.error(err) if err else st.success(f"Пароль для «{user['username']}» изменён. Сообщите его пользователю.")
+    with t2:
+        new_role = st.selectbox("Роль", ["student", "teacher"], index=0 if user["role"] == "student" else 1,
+                                format_func=lambda r: roles[r])
+        cls_opts = {"—": None, **{f"{c['name']} · {c['join_code']}": cid for cid, c in classes.items()}}
+        cur = next((k for k, v in cls_opts.items() if v == user.get("class_id")), "—")
+        new_cls = st.selectbox("Класс ученика", list(cls_opts), index=list(cls_opts).index(cur))
+        if st.button("Сохранить изменения"):
+            store.update("users", user["id"], {"role": new_role,
+                                               "class_id": cls_opts[new_cls] if new_role == "student" else None})
+            st.success("Сохранено")
+    with t3:
+        st.warning("Удаляется аккаунт и все его задания, решения и достижения.")
+        if st.checkbox(f"Да, удалить «{user['username']}»") and st.button("Удалить навсегда", type="primary"):
+            for coll in ("tasks", "submissions", "achievements"):
+                for d in store.find(coll, student_id=user["id"]):
+                    store.delete(coll, d["id"])
+            store.delete("users", user["id"])
+            st.success("Пользователь удалён")
+
+
+def admin_classes():
+    st.subheader("🏫 Все классы")
+    classes = store.all("classes")
+    teachers = {u["id"]: u for u in store.find("users", role="teacher")}
+    if not classes:
+        st.info("Классов пока нет. Их создают учителя.")
+        return
+    rows = []
+    for c in classes:
+        df = tutor.submissions_df(store, class_id=c["id"])
+        studs = store.find("users", class_id=c["id"], role="student")
+        rows.append({"Класс": c["name"], "Код": c["join_code"],
+                     "Учитель": teachers.get(c["teacher_id"], {}).get("full_name", "—"),
+                     "Учеников": len(studs),
+                     "Средний этап": round(sum(s.get("current_stage", 1) for s in studs) / len(studs), 1) if studs else 0,
+                     "Решений": len(df), "Средний балл": round(df["score"].mean()) if not df.empty else 0})
+    summary = pd.DataFrame(rows)
+    st.dataframe(summary, hide_index=True, width="stretch")
+    if summary["Учеников"].sum():
+        fig = px.bar(summary, x="Класс", y="Средний балл", color="Средний этап", title="Сравнение классов",
+                     range_y=[0, 100])
+        st.plotly_chart(fig, width="stretch")
+    st.download_button("⬇️ Скачать сводку (CSV)", summary.to_csv(index=False).encode("utf-8-sig"),
+                       "school_summary.csv", "text/csv")
+    if teachers:
+        st.subheader("🔁 Передать класс другому учителю")
+        cl = {f"{c['name']} · {c['join_code']}": c for c in classes}
+        c_sel = cl[st.selectbox("Класс", list(cl))]
+        t_opts = {f"{t['full_name']} ({t['username']})": tid for tid, t in teachers.items()}
+        t_sel = st.selectbox("Новый учитель", list(t_opts))
+        if st.button("Передать"):
+            store.update("classes", c_sel["id"], {"teacher_id": t_opts[t_sel]})
+            st.success("Класс передан")
+
+
+def admin_settings(admin):
+    st.subheader("🔑 Безопасность и настройки")
+    st.write(f"Код для регистрации учителей: `{secret('TEACHER_CODE', 'TEACHER-2026')}`")
+    st.write(f"ИИ: **{ai.provider + ' / ' + ai.model if ai.enabled else 'не подключён (офлайн-режим)'}** · "
+             f"Хранилище: **{store.name}**")
+    if ADMIN_FROM_SECRETS:
+        st.info("Пароль администратора задан в secrets (ADMIN_PASSWORD) — меняйте его там.")
+    else:
+        if auth.verify_password(auth.DEFAULT_ADMIN_PASSWORD, admin["password_hash"]):
+            st.error("Используется пароль по умолчанию — смените его прямо сейчас!")
+        with st.form("admin_pw"):
+            p1 = st.text_input("Новый пароль администратора", type="password")
+            p2 = st.text_input("Повторите пароль", type="password")
+            if st.form_submit_button("Сменить пароль", type="primary"):
+                if p1 != p2:
+                    st.error("Пароли не совпадают")
+                else:
+                    err = auth.change_password(store, admin["id"], p1)
+                    st.error(err) if err else st.success("Пароль изменён")
+
+
+def admin_app(page):
+    admin = refresh_user()
+    if page == "👥 Пользователи":
+        st.title("Панель администратора")
+        admin_users()
+    elif page == "🏫 Все классы":
+        admin_classes()
+    elif page == "🔑 Настройки":
+        admin_settings(admin)
+    elif page == "💾 Данные":
+        teacher_data(admin)
+    elif page == "📝 План урока":
+        teacher_lesson_plan()
+    else:
+        cls = pick_class(admin)
+        if not cls:
+            return
+        if page == "📊 Класс":
+            teacher_class_analytics(cls)
+        elif page == "🎯 Этапы":
+            teacher_stage_analytics(cls)
+        elif page == "👤 Ученики":
+            teacher_student_view(cls)
+
+
 # ---------------- main ----------------
 
 def main():
@@ -529,18 +672,30 @@ def main():
         return
     user = st.session_state.user
     with st.sidebar:
-        st.markdown(f"## 🐍 PyMentor\n**{user['full_name']}**  \n{'👩‍🏫 Учитель' if user['role'] == 'teacher' else '🎓 Ученик'}")
-        if user["role"] == "teacher":
+        role_label = {"admin": "🛡️ Администратор", "teacher": "👩‍🏫 Учитель"}.get(user["role"], "🎓 Ученик")
+        st.markdown(f"## 🐍 PyMentor\n**{user['full_name']}**  \n{role_label}")
+        if user["role"] == "admin":
+            page = st.radio("Меню", ["👥 Пользователи", "🏫 Все классы", "📊 Класс", "🎯 Этапы", "👤 Ученики",
+                                     "📝 План урока", "💾 Данные", "🔑 Настройки"])
+        elif user["role"] == "teacher":
             page = st.radio("Меню", ["🏫 Классы", "📊 Класс", "🎯 Этапы", "👤 Ученики", "📝 План урока", "💾 Данные"])
         else:
             page = st.radio("Меню", ["🏠 Мой прогресс", "🧩 Задания", "🏆 Достижения", "💬 Наставник"])
         st.divider()
         st.caption(("🤖 ИИ: " + ai.provider) if ai.enabled else "📚 Офлайн-режим (без ключа ИИ)")
         st.caption(f"💾 {store.name}")
+        if user["role"] != "admin":
+            with st.expander("🔑 Сменить пароль"):
+                np1 = st.text_input("Новый пароль", type="password", key="own_pw")
+                if st.button("Сменить"):
+                    err = auth.change_password(store, user["id"], np1)
+                    st.error(err) if err else st.success("Пароль изменён")
         if st.button("Выйти"):
             st.session_state.clear()
             st.rerun()
-    if user["role"] == "teacher":
+    if user["role"] == "admin":
+        admin_app(page)
+    elif user["role"] == "teacher":
         teacher_app(page)
     else:
         student_app(page)
