@@ -133,6 +133,64 @@ def stage_stats(store, class_id, stage) -> dict:
     }
 
 
+# ---------------- контекст {ЯЗЫК} / {ВОЗРАСТ} ----------------
+
+LANGUAGES = ["Русский", "Қазақша", "English"]
+
+
+def context_line(store, class_id=None) -> str:
+    cls = store.get("classes", class_id) if class_id else None
+    lang = (cls or {}).get("language", "Русский")
+    age = (cls or {}).get("age", "школьники 12-17 лет")
+    return f"КОНТЕКСТ: язык ответа — {lang}; возраст/класс учеников — {age}.\n\n"
+
+
+# ---------------- входная диагностика ----------------
+
+def diagnostic_tasks():
+    """По одной лёгкой задаче на этапы 1-5."""
+    return [dict(OFFLINE_BANK[s][0], stage=s) for s in range(1, 6)]
+
+
+def run_diagnostic(store, ai, student, codes: dict) -> dict:
+    """codes: {stage: код}. Определяет стартовый этап, сохраняет попытки как решения."""
+    results, start = [], None
+    for t in diagnostic_tasks():
+        code = codes.get(t["stage"], "") or ""
+        check = run_tests(code, t["func_name"], t["tests"]) if code.strip() else \
+            {"passed": 0, "total": len(t["tests"]), "score": 0.0, "error": "нет ответа", "error_type": "NoAnswer", "failures": []}
+        results.append({"stage": t["stage"], "skill": t["skill"], "title": t["title"],
+                        "passed": check["passed"], "total": check["total"], "error": check.get("error")})
+        if check["score"] < 1 and start is None:
+            start = t["stage"]
+        if code.strip():
+            store.insert("submissions", {
+                "task_id": f"diag_{student['id']}_{t['stage']}", "student_id": student["id"],
+                "class_id": student.get("class_id"), "stage": t["stage"], "skill": t["skill"],
+                "difficulty": 1, "title": "Диагностика: " + t["title"], "code": code,
+                "passed": check["passed"], "total": check["total"], "test_score": check["score"],
+                "quality_score": None, "score": round(100 * check["score"]),
+                "error_type": check.get("error_type"), "error": check.get("error"),
+                "failures": check.get("failures", [])[:3], "mistakes": [], "attempt": 1, "diagnostic": True})
+    start = start or 6
+    weak = [r["skill"] for r in results if r["passed"] < r["total"]]
+    result = {"start_stage": start, "weak_skills": weak,
+              "comment": f"Входной тест: решено {sum(r['passed'] == r['total'] for r in results)} из 5. "
+                         f"Начинаем с этапа {start}: {STAGES[start]['title']}."}
+    if ai.enabled:
+        try:
+            r = ai.chat_json(context_line(store, student.get("class_id")) + prompts.diagnostic_prompt(results), 800)
+            if int(r.get("start_stage", 0)) in STAGES:
+                result.update(r)
+                result["start_stage"] = int(r["start_stage"])
+        except Exception:  # noqa: BLE001
+            pass
+    result["results"] = results
+    store.update("users", student["id"], {"current_stage": result["start_stage"], "difficulty": 1,
+                                           "diagnosed": True, "diagnostic": result})
+    return result
+
+
 # ---------------- генерация задания ----------------
 
 def adapt_difficulty(student, df) -> int:
@@ -147,9 +205,15 @@ def adapt_difficulty(student, df) -> int:
 
 
 def pick_target(student, df):
-    """70% — текущий этап (самый слабый навык), 30% — повтор слабого навыка прошлых этапов."""
+    """70% — текущий этап (самый слабый навык), 30% — повтор слабого навыка прошлых этапов.
+    Если средний балл последних 3 попыток < 50% — обязательный повтор самого слабого навыка."""
     stage = student.get("current_stage", 1)
     skills = skill_mastery(df)
+    if len(df) >= 3 and df["score"].tail(3).mean() < 50:
+        weak_all = sorted(((v, k) for k, v in skills.items() if v < 60 and int(k.split(":")[0]) <= stage))
+        if weak_all:
+            k = weak_all[0][1]
+            return int(k.split(":")[0]), k.split(":", 1)[1], True
     weak_past = [(int(k.split(":")[0]), k.split(":", 1)[1]) for k, v in skills.items()
                  if v < 60 and int(k.split(":")[0]) < stage]
     if weak_past and random.random() < 0.3:
@@ -173,10 +237,11 @@ def generate_task(store, ai, student, teacher_note: str = ""):
             "weak_skills": student_stats(store, student)["weak_skills"],
             "recent_errors": list(df["error_type"].dropna().tail(5)) if not df.empty else [],
             "solved_titles": solved_titles, "teacher_note": teacher_note,
+            "diagnostic": (student.get("diagnostic") or {}).get("comment", ""),
         }
         for _ in range(2):
             try:
-                t = ai.chat_json(prompts.task_prompt(profile))
+                t = ai.chat_json(context_line(store, student.get("class_id")) + prompts.task_prompt(profile))
                 t = validate_task(t)
                 if len(t["tests"]) >= 3:
                     task, source = t, "ai"
@@ -206,7 +271,7 @@ def submit(store, ai, student, task, code):
     review = {}
     if ai.enabled:
         try:
-            review = ai.chat_json(prompts.review_prompt(task, code, check), max_tokens=1200)
+            review = ai.chat_json(context_line(store, student.get("class_id")) + prompts.review_prompt(task, code, check), max_tokens=1200)
         except Exception:  # noqa: BLE001
             review = {}
     test_score = check["score"]
@@ -287,10 +352,10 @@ def award_achievements(store, student, task, attempts, test_score):
 
 # ---------------- подсказки и отчёты ----------------
 
-def get_hint(ai, task, code, level):
+def get_hint(ai, task, code, level, ctx=""):
     if ai.enabled:
         try:
-            return ai.chat(prompts.hint_prompt(task, code, level), max_tokens=500)
+            return ai.chat(ctx + prompts.hint_prompt(task, code, level), max_tokens=500)
         except Exception:  # noqa: BLE001
             pass
     hints = task.get("hints") or ["Перечитай условие и разбери пример вручную."]
@@ -301,7 +366,7 @@ def student_report(store, ai, student):
     stats = student_stats(store, student)
     if ai.enabled:
         try:
-            text = ai.chat(prompts.student_report_prompt(student["full_name"], stats), max_tokens=2000)
+            text = ai.chat(context_line(store, student.get("class_id")) + prompts.student_report_prompt(student["full_name"], stats), max_tokens=2000)
             return _save_report(store, "student", student["id"], text)
         except Exception:  # noqa: BLE001
             pass
@@ -326,7 +391,7 @@ def stage_report(store, ai, cls, stage):
     title = f"Этап {stage}: {STAGES[stage]['title']}"
     if ai.enabled and stats["students"]:
         try:
-            text = ai.chat(prompts.stage_report_prompt(title, stats), max_tokens=2000)
+            text = ai.chat(context_line(store, cls["id"]) + prompts.stage_report_prompt(title, stats), max_tokens=2000)
             return _save_report(store, f"stage_{stage}", cls["id"], text)
         except Exception:  # noqa: BLE001
             pass
@@ -343,7 +408,7 @@ def class_report(store, ai, cls):
              "stages": {STAGES[s]["title"]: stage_stats(store, cls["id"], s)["avg"] for s in STAGES}}
     if ai.enabled and not m.empty:
         try:
-            text = ai.chat(prompts.class_report_prompt(cls["name"], stats), max_tokens=2500)
+            text = ai.chat(context_line(store, cls["id"]) + prompts.class_report_prompt(cls["name"], stats), max_tokens=2500)
             return _save_report(store, "class", cls["id"], text)
         except Exception:  # noqa: BLE001
             pass

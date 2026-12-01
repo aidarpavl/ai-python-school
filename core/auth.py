@@ -45,6 +45,7 @@ def register(store, username, password, full_name, role, class_code=None, teache
         "username": username, "password_hash": hash_password(password),
         "full_name": full_name.strip() or username, "role": role, "class_id": class_id,
         "current_stage": 1, "difficulty": 1, "xp": 0,
+        "diagnosed": role != "student",
     })
     return user, None
 

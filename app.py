@@ -8,7 +8,7 @@ import streamlit as st
 
 from core import auth, tutor
 from core.ai import AIClient
-from core.curriculum import STAGES, PASS_MASTERY, MIN_SOLVED
+from core.curriculum import STAGES, PASS_MASTERY, MIN_SOLVED, starter_for
 from core.storage import FirestoreStore, SQLiteStore, github_backup, github_restore
 
 st.set_page_config(page_title="PyMentor — Python с ИИ", page_icon="🐍", layout="wide")
@@ -165,8 +165,16 @@ def student_task_page(student):
     if not student.get("class_id"):
         st.warning("Вы не состоите в классе.")
         return
+    if student.get("diagnosed", True) is False:
+        diagnostic_page(student)
+        return
     tasks = [t for t in store.find("tasks", student_id=student["id"]) if t.get("status") == "assigned"]
     tasks.sort(key=lambda t: t["created_at"])
+    if st.session_state.get("diag_done"):
+        d = st.session_state.pop("diag_done")
+        st.success(f"🩺 Диагностика завершена. {d.get('comment', '')}")
+        if d.get("weak_skills"):
+            st.info("Навыки, которые подтянем: " + ", ".join(d["weak_skills"]))
     st.subheader(f"🧩 Задание · этап {stage_name(student.get('current_stage', 1))}")
     if not tasks:
         st.write("Активных заданий нет. ИИ составит новое задание по твоим результатам.")
@@ -207,7 +215,8 @@ def student_task_page(student):
     if c2.button(f"💡 Подсказка ({level}/4)", disabled=level >= 4):
         st.session_state[hint_key] = level + 1
         with st.spinner("Наставник думает…"):
-            st.session_state[f"hinttext_{task['id']}"] = tutor.get_hint(ai, task, code, level + 1)
+            st.session_state[f"hinttext_{task['id']}"] = tutor.get_hint(ai, task, code, level + 1,
+                                                                            tutor.context_line(store, student.get("class_id")))
         st.rerun()
     if st.session_state.get(f"hinttext_{task['id']}"):
         st.info(f"💡 Подсказка уровня {level}: " + st.session_state[f"hinttext_{task['id']}"])
@@ -215,6 +224,35 @@ def student_task_page(student):
     res = st.session_state.get("last_result")
     if res and res["task_id"] == task["id"]:
         show_result(res)
+
+
+def diagnostic_page(student):
+    st.subheader("🩺 Входная диагностика")
+    st.write("Реши 5 коротких задач — от простых к сложным. Так ИИ-наставник поймёт, с какого этапа тебе начать. "
+             "Если задача пока непонятна — оставь её пустой, это нормально.")
+    codes = {}
+    for t in tutor.diagnostic_tasks():
+        with st.container(border=True):
+            st.markdown(f"**Этап {t['stage']}. {t['title']}**")
+            st.markdown(t["description"])
+            key = f"diag_{student['id']}_{t['stage']}"
+            if key not in st.session_state:
+                st.session_state[key] = t.get("starter_code") or starter_for(t["func_name"], t["solution"])
+            codes[t["stage"]] = st.text_area("Код", height=140, key=key)
+    c1, c2 = st.columns([1, 3])
+    if c1.button("✅ Завершить диагностику", type="primary"):
+        starters = {t["stage"]: starter_for(t["func_name"], t["solution"])
+                    for t in tutor.diagnostic_tasks()}
+        clean = {k: ("" if v.strip() == starters[k].strip() else v) for k, v in codes.items()}
+        with st.spinner("Проверяю и анализирую…"):
+            res = tutor.run_diagnostic(store, ai, student, clean)
+        st.session_state.user = store.get("users", student["id"])
+        st.session_state.diag_done = res
+        st.rerun()
+    if c2.button("Пропустить и начать с этапа 1"):
+        store.update("users", student["id"], {"diagnosed": True, "current_stage": 1,
+                                               "diagnostic": {"start_stage": 1, "comment": "Диагностика пропущена."}})
+        st.rerun()
 
 
 def show_result(res):
@@ -271,7 +309,7 @@ def mentor_chat(student):
         hist.append({"role": "user", "content": q})
         st.chat_message("user").markdown(q)
         context = "\n".join(f"{m['role']}: {m['content']}" for m in hist[-6:])
-        prompt = (f"Ученик на этапе {student.get('current_stage', 1)}. Диалог:\n{context}\n\n"
+        prompt = tutor.context_line(store, student.get("class_id")) + (f"Ученик на этапе {student.get('current_stage', 1)}. Диалог:\n{context}\n\n"
                   "Ответь ученику коротко и понятно, с маленьким примером. Не решай за него текущие задания.")
         with st.spinner("…"):
             try:
@@ -288,6 +326,8 @@ def student_app(page):
         st.title(f"Привет, {student['full_name']}! 👋")
         cls = store.get("classes", student["class_id"]) if student.get("class_id") else None
         st.caption(f"Класс: {cls['name'] if cls else '—'} · Чтобы пройти этап: освоение ≥ {PASS_MASTERY}% и {MIN_SOLVED}+ решённых задач")
+        if student.get("diagnosed", True) is False:
+            st.info("👉 Начни с входной диагностики в разделе «🧩 Задания».")
         student_dashboard(student)
         st.subheader("🧾 Анализ от ИИ-наставника")
         if st.button("Сформировать мой анализ"):
@@ -307,15 +347,25 @@ def teacher_classes(teacher):
     classes = store.find("classes", teacher_id=teacher["id"])
     st.subheader("🏫 Мои классы")
     with st.form("new_class", clear_on_submit=True):
-        c1, c2 = st.columns([3, 1])
+        c1, c2, c3, c4 = st.columns([3, 2, 2, 1.4])
         name = c1.text_input("Название класса", placeholder="8 «А», группа Python-1")
-        if c2.form_submit_button("Создать класс", type="primary") and name:
-            store.insert("classes", {"name": name, "teacher_id": teacher["id"], "join_code": auth.join_code()})
+        lang = c2.selectbox("Язык ИИ-наставника", tutor.LANGUAGES)
+        age = c3.text_input("Возраст / класс", placeholder="8 класс, 14 лет")
+        if c4.form_submit_button("Создать класс", type="primary") and name:
+            store.insert("classes", {"name": name, "teacher_id": teacher["id"], "join_code": auth.join_code(),
+                                     "language": lang, "age": age or "школьники 12-17 лет"})
             st.rerun()
     for cls in classes:
         students = store.find("users", class_id=cls["id"], role="student")
         with st.expander(f"**{cls['name']}** · учеников: {len(students)} · код для входа: `{cls['join_code']}`"):
             st.write("Ученики регистрируются на портале и вводят этот код класса.")
+            e1, e2, e3 = st.columns([2, 2, 1])
+            langs = tutor.LANGUAGES
+            lang = e1.selectbox("Язык ИИ", langs, index=langs.index(cls.get("language", "Русский")) if cls.get("language", "Русский") in langs else 0, key=f"lang_{cls['id']}")
+            age = e2.text_input("Возраст / класс", cls.get("age", ""), key=f"age_{cls['id']}")
+            if e3.button("Сохранить", key=f"save_{cls['id']}"):
+                store.update("classes", cls["id"], {"language": lang, "age": age})
+                st.success("Сохранено")
             if students:
                 st.dataframe(pd.DataFrame([{"Ученик": s["full_name"], "Логин": s["username"],
                                             "Этап": s.get("current_stage", 1), "XP": s.get("xp", 0),
@@ -457,6 +507,17 @@ def teacher_student_view(cls):
         if st.button("Сохранить"):
             store.update("users", student["id"], {"current_stage": new_stage, "difficulty": new_diff})
             st.success("Сохранено")
+        st.divider()
+        diag = student.get("diagnostic")
+        if student.get("diagnosed", True) is False:
+            st.info("🩺 Ученик ещё не прошёл входную диагностику.")
+        elif diag:
+            st.markdown(f"🩺 **Диагностика:** стартовый этап {diag.get('start_stage')}. {diag.get('comment', '')}")
+            if diag.get("results"):
+                st.dataframe(pd.DataFrame(diag["results"]), hide_index=True, width="stretch")
+        if st.button("🔄 Назначить диагностику заново"):
+            store.update("users", student["id"], {"diagnosed": False})
+            st.success("При следующем входе в «Задания» ученик пройдёт диагностику.")
 
 
 def show_last_report(scope, target_id):
@@ -472,13 +533,14 @@ def teacher_lesson_plan():
     if topic == "Своя тема":
         topic = st.text_input("Тема урока")
     age = st.text_input("Возраст / класс", "8 класс, 14 лет")
+    lang = st.selectbox("Язык плана", tutor.LANGUAGES)
     if st.button("Составить план", type="primary") and topic:
         if not ai.enabled:
             st.warning("ИИ не подключён — используйте SUPER_PROMPT.md в любом чат-боте с командой [ПЛАН УРОКА].")
         else:
             from core.prompts import lesson_plan_prompt
             with st.spinner("Составляю план…"):
-                st.markdown(ai.chat(lesson_plan_prompt(topic, age), max_tokens=2500))
+                st.markdown(ai.chat(f"КОНТЕКСТ: язык ответа — {lang}.\n\n" + lesson_plan_prompt(topic, age), max_tokens=2500))
     with st.expander("🧠 Супер-промт (для любого чат-бота)"):
         try:
             st.markdown(open("SUPER_PROMPT.md", encoding="utf-8").read())

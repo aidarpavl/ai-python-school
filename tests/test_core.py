@@ -69,7 +69,10 @@ class FakeAI:
     def chat(self, prompt, max_tokens=0, json_mode=False):
         return "### Анализ\nВсё хорошо."
     def chat_json(self, prompt, max_tokens=0):
-        if prompt.startswith("[ЗАДАНИЕ]"):
+        if "[ДИАГНОСТИКА]" in prompt:
+            return {"start_stage": 3, "weak_skills": ["while"], "comment": "Начнём с циклов"}
+        if "[ЗАДАНИЕ]" in prompt:
+            assert "язык ответа — Қазақша" in prompt
             return {"title": "Удвоение", "skill": "арифметика", "difficulty": 2,
                     "description": "Верни x*2", "func_name": "double",
                     "starter_code": "def double(x):\n    pass",
@@ -83,7 +86,7 @@ class FakeAI:
 def test_ai_path(tmp_path):
     store = SQLiteStore(str(tmp_path / "a.db"))
     t, _ = auth.register(store, "teach", "secret1", "T", "teacher")
-    store.insert("classes", {"name": "9Б", "teacher_id": t["id"], "join_code": "ZZZ999"})
+    store.insert("classes", {"name": "9Б", "teacher_id": t["id"], "join_code": "ZZZ999", "language": "Қазақша", "age": "9 класс"})
     st, _ = auth.register(store, "bek", "secret1", "Бек", "student", class_code="ZZZ999")
     task = tutor.generate_task(store, FakeAI(), st)
     assert task["source"] == "ai" and len(task["tests"]) == 3  # неверный тест отброшен
@@ -103,3 +106,29 @@ def test_admin(tmp_path):
     assert auth.login(store, "admin", "FromSecrets123")
     assert not auth.login(store, "admin", auth.DEFAULT_ADMIN_PASSWORD)
     assert auth.change_password(store, a["id"], "123") is not None
+
+
+def test_diagnostic_and_review(tmp_path):
+    store = SQLiteStore(str(tmp_path / "d.db"))
+    t, _ = auth.register(store, "teach", "secret1", "T", "teacher")
+    store.insert("classes", {"name": "7В", "teacher_id": t["id"], "join_code": "DDD111"})
+    st, _ = auth.register(store, "dana", "secret1", "Дана", "student", class_code="DDD111")
+    assert st["diagnosed"] is False
+    sols = {d["stage"]: d["solution"] for d in tutor.diagnostic_tasks()}
+    res = tutor.run_diagnostic(store, AIClient(), st, {1: sols[1], 2: sols[2], 3: "def sum_to(n):\n    return 0"})
+    st = store.get("users", st["id"])
+    assert res["start_stage"] == 3 and st["current_stage"] == 3 and st["diagnosed"]
+    assert "for и range" in res["weak_skills"] or res["weak_skills"]
+    # с ИИ стартовый этап берётся из ответа ИИ
+    st2, _ = auth.register(store, "erlan", "secret1", "Ерлан", "student", class_code="DDD111")
+    assert tutor.run_diagnostic(store, FakeAI(), st2, {})["start_stage"] == 3
+    # 3 плохие попытки подряд -> обязательный повтор слабого навыка
+    st = store.get("users", st["id"])
+    for _ in range(3):
+        task = tutor.generate_task(store, AIClient(), st)
+        tutor.submit(store, AIClient(), st, task, task["starter_code"])
+        st = store.get("users", st["id"])
+    import pandas as pd
+    df = tutor.submissions_df(store, student_id=st["id"])
+    stage, skill, is_review = tutor.pick_target(st, df)
+    assert is_review and stage <= st["current_stage"]
