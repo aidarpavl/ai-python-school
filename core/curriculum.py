@@ -1,0 +1,168 @@
+"""Учебная программа: 8 этапов, навыки и офлайн-банк заданий (работает без ключа ИИ)."""
+
+STAGES = {
+    1: {"title": "Переменные, типы, арифметика", "skills": ["переменные", "типы данных", "арифметика", "преобразование типов"]},
+    2: {"title": "Условия", "skills": ["if/else", "elif", "логические операторы", "сравнения"]},
+    3: {"title": "Циклы", "skills": ["for и range", "while", "накопление суммы", "break/continue"]},
+    4: {"title": "Строки", "skills": ["индексы и срезы", "методы строк", "перебор символов", "форматирование"]},
+    5: {"title": "Списки и словари", "skills": ["списки", "словари", "множества", "сортировка"]},
+    6: {"title": "Функции", "skills": ["параметры и return", "значения по умолчанию", "рекурсия", "lambda"]},
+    7: {"title": "Исключения и текст", "skills": ["try/except", "обработка ошибок ввода", "разбор текста", "валидация"]},
+    8: {"title": "ООП", "skills": ["классы", "методы", "наследование", "инкапсуляция"]},
+}
+
+PASS_MASTERY = 80      # % освоения для перехода на следующий этап
+MIN_SOLVED = 3         # минимум решённых задач на этапе
+
+
+def T(args, expected):
+    return {"args": args, "expected": expected}
+
+
+# Офлайн-банк: по 3 задачи на этап (сложность 1, 3, 5)
+OFFLINE_BANK = {
+    1: [
+        dict(title="Стоимость покупки", skill="арифметика", difficulty=1, func_name="total_price",
+             description="Тетрадь стоит `price` тенге. Напиши функцию `total_price(price, count)`, которая возвращает стоимость `count` тетрадей.\n\nПример: `total_price(150, 4)` → `600`",
+             tests=[T([150, 4], 600), T([0, 10], 0), T([99, 1], 99), T([250, 3], 750), T([1, 0], 0)],
+             hints=["Какое арифметическое действие нужно?", "Используй умножение `*`.", "return price * ..."],
+             solution="def total_price(price, count):\n    return price * count"),
+        dict(title="Секунды в часы", skill="арифметика", difficulty=3, func_name="to_hms",
+             description="Функция `to_hms(seconds)` возвращает строку вида `'Ч:ММ:СС'`.\n\nПример: `to_hms(3725)` → `'1:02:05'`",
+             tests=[T([3725], "1:02:05"), T([0], "0:00:00"), T([59], "0:00:59"), T([3600], "1:00:00"), T([86399], "23:59:59")],
+             hints=["Сколько секунд в часе и в минуте?", "Используй `//` и `%`.", "Для двух цифр: f'{m:02d}'"],
+             solution="def to_hms(seconds):\n    h = seconds // 3600\n    m = seconds % 3600 // 60\n    s = seconds % 60\n    return f'{h}:{m:02d}:{s:02d}'"),
+        dict(title="Сумма цифр числа", skill="преобразование типов", difficulty=5, func_name="digit_sum",
+             description="Функция `digit_sum(n)` возвращает сумму цифр неотрицательного целого числа.\n\nПример: `digit_sum(2026)` → `10`",
+             tests=[T([2026], 10), T([0], 0), T([9], 9), T([99999], 45), T([1000001], 2)],
+             hints=["Как получить последнюю цифру числа?", "Можно превратить число в строку `str(n)`.", "Пройди по символам и сложи `int(ch)`."],
+             solution="def digit_sum(n):\n    return sum(int(c) for c in str(n))"),
+    ],
+    2: [
+        dict(title="Чётное или нечётное", skill="if/else", difficulty=1, func_name="parity",
+             description="Функция `parity(n)` возвращает `'чётное'` или `'нечётное'`.",
+             tests=[T([4], "чётное"), T([7], "нечётное"), T([0], "чётное"), T([-3], "нечётное"), T([100], "чётное")],
+             hints=["Какой остаток от деления на 2 у чётного числа?", "Используй `n % 2 == 0`.", "if ...: return 'чётное' else: ..."],
+             solution="def parity(n):\n    if n % 2 == 0:\n        return 'чётное'\n    return 'нечётное'"),
+        dict(title="Оценка по баллам", skill="elif", difficulty=3, func_name="grade",
+             description="По баллу 0–100 верни оценку: 85+ → `5`, 70+ → `4`, 50+ → `3`, иначе `2`.",
+             tests=[T([100], 5), T([85], 5), T([84], 4), T([70], 4), T([50], 3), T([49], 2), T([0], 2)],
+             hints=["Проверяй условия от большего к меньшему.", "Используй if / elif / else.", "if score >= 85: return 5 ..."],
+             solution="def grade(score):\n    if score >= 85:\n        return 5\n    elif score >= 70:\n        return 4\n    elif score >= 50:\n        return 3\n    return 2"),
+        dict(title="Високосный год", skill="логические операторы", difficulty=5, func_name="is_leap",
+             description="Год високосный, если делится на 4, но не на 100, либо делится на 400. Верни `True`/`False`.",
+             tests=[T([2024], True), T([1900], False), T([2000], True), T([2023], False), T([2100], False), T([2400], True)],
+             hints=["Запиши два условия отдельно.", "Объедини через `and`, `or`, `not`.", "(y%4==0 and y%100!=0) or ..."],
+             solution="def is_leap(y):\n    return (y % 4 == 0 and y % 100 != 0) or y % 400 == 0"),
+    ],
+    3: [
+        dict(title="Сумма от 1 до n", skill="накопление суммы", difficulty=1, func_name="sum_to",
+             description="Функция `sum_to(n)` возвращает 1 + 2 + … + n с помощью цикла.",
+             tests=[T([1], 1), T([5], 15), T([10], 55), T([0], 0), T([100], 5050)],
+             hints=["Заведи переменную-сумму = 0.", "Цикл `for i in range(1, n + 1)`.", "total += i"],
+             solution="def sum_to(n):\n    total = 0\n    for i in range(1, n + 1):\n        total += i\n    return total"),
+        dict(title="Сколько лет копить", skill="while", difficulty=3, func_name="years_to_goal",
+             description="На депозите `money` тенге, каждый год +`percent`%. За сколько лет сумма станет не меньше `goal`?",
+             tests=[T([1000, 10, 1210], 2), T([1000, 10, 1000], 0), T([100, 50, 300], 3), T([500, 20, 1000], 4)],
+             hints=["Количество повторов заранее неизвестно — какой цикл подойдёт?", "while money < goal:", "money = money * (1 + percent / 100); years += 1"],
+             solution="def years_to_goal(money, percent, goal):\n    years = 0\n    while money < goal:\n        money *= 1 + percent / 100\n        years += 1\n    return years"),
+        dict(title="Простые числа", skill="break/continue", difficulty=5, func_name="primes_upto",
+             description="Верни список всех простых чисел от 2 до `n` включительно.",
+             tests=[T([10], [2, 3, 5, 7]), T([1], []), T([2], [2]), T([30], [2, 3, 5, 7, 11, 13, 17, 19, 23, 29])],
+             hints=["Число простое, если нет делителей кроме 1 и самого себя.", "Вложенный цикл и `break` при найденном делителе.", "Проверяй делители до √n."],
+             solution="def primes_upto(n):\n    res = []\n    for x in range(2, n + 1):\n        for d in range(2, int(x ** 0.5) + 1):\n            if x % d == 0:\n                break\n        else:\n            res.append(x)\n    return res"),
+    ],
+    4: [
+        dict(title="Инициалы", skill="индексы и срезы", difficulty=1, func_name="initials",
+             description="`initials('Айгерим Сапарова')` → `'А.С.'`",
+             tests=[T(["Айгерим Сапарова"], "А.С."), T(["Иван Петров"], "И.П."), T(["Ali Khan"], "A.K.")],
+             hints=["Раздели строку на слова.", "`name.split()`", "Возьми `[0]` каждого слова."],
+             solution="def initials(full):\n    a, b = full.split()\n    return a[0] + '.' + b[0] + '.'"),
+        dict(title="Палиндром", skill="методы строк", difficulty=3, func_name="is_palindrome",
+             description="Проверь, палиндром ли фраза, игнорируя пробелы и регистр. `'А роза упала на лапу Азора'` → `True`",
+             tests=[T(["А роза упала на лапу Азора"], True), T(["шалаш"], True), T(["python"], False), T([""], True), T(["Казак"], True)],
+             hints=["Сначала нормализуй строку.", "`.lower()` и `.replace(' ', '')`", "Сравни строку с `s[::-1]`."],
+             solution="def is_palindrome(s):\n    t = s.lower().replace(' ', '')\n    return t == t[::-1]"),
+        dict(title="Сжатие строки", skill="перебор символов", difficulty=5, func_name="compress",
+             description="`compress('aaabccdddd')` → `'a3b1c2d4'`",
+             tests=[T(["aaabccdddd"], "a3b1c2d4"), T([""], ""), T(["a"], "a1"), T(["abc"], "a1b1c1"), T(["zzzzzz"], "z6")],
+             hints=["Иди по строке и считай одинаковые символы подряд.", "Когда символ меняется — допиши результат.", "Не забудь последнюю группу."],
+             solution="def compress(s):\n    if not s:\n        return ''\n    res, cur, cnt = '', s[0], 0\n    for ch in s:\n        if ch == cur:\n            cnt += 1\n        else:\n            res += cur + str(cnt)\n            cur, cnt = ch, 1\n    return res + cur + str(cnt)"),
+    ],
+    5: [
+        dict(title="Средний балл", skill="списки", difficulty=1, func_name="average",
+             description="Верни средний балл списка, округлённый до 1 знака. Пустой список → `0`.",
+             tests=[T([[5, 4, 3]], 4.0), T([[5]], 5.0), T([[]], 0), T([[4, 5, 5, 3]], 4.2)],
+             hints=["Что делать с пустым списком?", "sum() и len()", "round(..., 1)"],
+             solution="def average(marks):\n    if not marks:\n        return 0\n    return round(sum(marks) / len(marks), 1)"),
+        dict(title="Частота слов", skill="словари", difficulty=3, func_name="word_freq",
+             description="Верни словарь «слово → сколько раз встречается» (регистр не важен).",
+             tests=[T(["Мама мыла раму мама"], {"мама": 2, "мыла": 1, "раму": 1}), T([""], {}), T(["a A a"], {"a": 3})],
+             hints=["Раздели текст на слова.", "Используй словарь и `.get(word, 0)`.", "d[w] = d.get(w, 0) + 1"],
+             solution="def word_freq(text):\n    d = {}\n    for w in text.lower().split():\n        d[w] = d.get(w, 0) + 1\n    return d"),
+        dict(title="Топ учеников", skill="сортировка", difficulty=5, func_name="top_students",
+             description="На вход словарь `{имя: балл}` и `k`. Верни список `k` имён с наибольшими баллами; при равенстве — по алфавиту.",
+             tests=[T([{"Аян": 90, "Бек": 95, "Дина": 90}, 2], ["Бек", "Аян"]), T([{"A": 1}, 3], ["A"]), T([{}, 2], []), T([{"x": 5, "y": 5, "z": 7}, 3], ["z", "x", "y"])],
+             hints=["Отсортируй пары (имя, балл).", "sorted(..., key=...)", "key=lambda p: (-p[1], p[0])"],
+             solution="def top_students(scores, k):\n    items = sorted(scores.items(), key=lambda p: (-p[1], p[0]))\n    return [name for name, _ in items[:k]]"),
+    ],
+    6: [
+        dict(title="Площадь прямоугольника", skill="параметры и return", difficulty=1, func_name="area",
+             description="`area(a, b=None)` — площадь прямоугольника; если `b` не передан, считай квадрат.",
+             tests=[T([3, 4], 12), T([5], 25), T([0, 7], 0), T([2, 2], 4)],
+             hints=["Что значит `b is None`?", "if b is None: b = a", "return a * b"],
+             solution="def area(a, b=None):\n    if b is None:\n        b = a\n    return a * b"),
+        dict(title="Факториал рекурсией", skill="рекурсия", difficulty=3, func_name="fact",
+             description="Напиши рекурсивную функцию `fact(n)`.",
+             tests=[T([0], 1), T([1], 1), T([5], 120), T([10], 3628800)],
+             hints=["Какой базовый случай?", "fact(0) = 1", "return n * fact(n - 1)"],
+             solution="def fact(n):\n    if n <= 1:\n        return 1\n    return n * fact(n - 1)"),
+        dict(title="Плоский список", skill="рекурсия", difficulty=5, func_name="flatten",
+             description="`flatten([1, [2, [3, 4]], 5])` → `[1, 2, 3, 4, 5]`",
+             tests=[T([[1, [2, [3, 4]], 5]], [1, 2, 3, 4, 5]), T([[]], []), T([[[[]]]], []), T([[1, 2]], [1, 2])],
+             hints=["Каждый элемент — число или список?", "isinstance(x, list)", "Для списка вызови flatten рекурсивно и расширь результат."],
+             solution="def flatten(items):\n    res = []\n    for x in items:\n        if isinstance(x, list):\n            res.extend(flatten(x))\n        else:\n            res.append(x)\n    return res"),
+    ],
+    7: [
+        dict(title="Безопасное деление", skill="try/except", difficulty=1, func_name="safe_div",
+             description="Верни `a / b`, а при делении на ноль — строку `'ошибка'`.",
+             tests=[T([6, 3], 2.0), T([1, 0], "ошибка"), T([0, 5], 0.0), T([7, 2], 3.5)],
+             hints=["Какое исключение возникает при делении на 0?", "ZeroDivisionError", "try: ... except ZeroDivisionError: ..."],
+             solution="def safe_div(a, b):\n    try:\n        return a / b\n    except ZeroDivisionError:\n        return 'ошибка'"),
+        dict(title="Сумма чисел из строки", skill="обработка ошибок ввода", difficulty=3, func_name="sum_numbers",
+             description="В строке слова и числа через пробел. Верни сумму всех целых чисел, остальное пропускай.\n\n`'5 яблок и 3 груши -2'` → `6`",
+             tests=[T(["5 яблок и 3 груши -2"], 6), T([""], 0), T(["нет чисел"], 0), T(["10 20 30"], 60)],
+             hints=["Раздели строку на части.", "int() выбрасывает ValueError для не-чисел.", "try: total += int(p) except ValueError: pass"],
+             solution="def sum_numbers(s):\n    total = 0\n    for p in s.split():\n        try:\n            total += int(p)\n        except ValueError:\n            pass\n    return total"),
+        dict(title="Проверка пароля", skill="валидация", difficulty=5, func_name="check_password",
+             description="Верни список проблем пароля (в этом порядке): `'короткий'` (<8 символов), `'нет цифры'`, `'нет заглавной'`. Хороший пароль → `[]`.",
+             tests=[T(["abc"], ["короткий", "нет цифры", "нет заглавной"]), T(["Password1"], []), T(["password1"], ["нет заглавной"]), T(["PASSWORDX"], ["нет цифры"])],
+             hints=["Проверь каждое правило отдельно.", "any(c.isdigit() for c in p)", "Добавляй сообщения в список по порядку."],
+             solution="def check_password(p):\n    errs = []\n    if len(p) < 8:\n        errs.append('короткий')\n    if not any(c.isdigit() for c in p):\n        errs.append('нет цифры')\n    if not any(c.isupper() for c in p):\n        errs.append('нет заглавной')\n    return errs"),
+    ],
+    8: [
+        dict(title="Класс Счётчик", skill="классы", difficulty=1, func_name="run_counter",
+             description="Создай класс `Counter` с методами `inc()` и `value()`. Функция `run_counter(n)` создаёт счётчик, вызывает `inc()` n раз и возвращает `value()`.",
+             tests=[T([0], 0), T([3], 3), T([10], 10)],
+             hints=["В __init__ задай self.count = 0.", "inc увеличивает self.count.", "run_counter создаёт Counter() и вызывает методы."],
+             solution="class Counter:\n    def __init__(self):\n        self.count = 0\n    def inc(self):\n        self.count += 1\n    def value(self):\n        return self.count\n\ndef run_counter(n):\n    c = Counter()\n    for _ in range(n):\n        c.inc()\n    return c.value()"),
+        dict(title="Банковский счёт", skill="инкапсуляция", difficulty=3, func_name="bank",
+             description="Класс `Account` с `deposit(x)`, `withdraw(x)` (если денег не хватает — операция игнорируется) и `balance()`. Функция `bank(ops)` принимает список операций вида `['+', 100]`/`['-', 50]` и возвращает итоговый баланс.",
+             tests=[T([[["+", 100], ["-", 30]]], 70), T([[["-", 10]]], 0), T([[]], 0), T([[["+", 50], ["-", 60], ["+", 5]]], 55)],
+             hints=["Храни баланс в self._balance.", "В withdraw проверь, хватает ли денег.", "Пройди по ops и вызывай нужный метод."],
+             solution="class Account:\n    def __init__(self):\n        self._balance = 0\n    def deposit(self, x):\n        self._balance += x\n    def withdraw(self, x):\n        if x <= self._balance:\n            self._balance -= x\n    def balance(self):\n        return self._balance\n\ndef bank(ops):\n    a = Account()\n    for op, x in ops:\n        a.deposit(x) if op == '+' else a.withdraw(x)\n    return a.balance()"),
+        dict(title="Фигуры и наследование", skill="наследование", difficulty=5, func_name="total_area",
+             description="Базовый класс `Shape` с методом `area()`. Наследники `Rect(w, h)` и `Square(a)` (наследуется от `Rect`). Функция `total_area(items)` получает список `['rect', w, h]` или `['square', a]` и возвращает сумму площадей.",
+             tests=[T([[["rect", 2, 3], ["square", 2]]], 10), T([[]], 0), T([[["square", 5]]], 25)],
+             hints=["Square — это Rect с равными сторонами.", "super().__init__(a, a)", "Создавай объекты по первому элементу списка."],
+             solution="class Shape:\n    def area(self):\n        return 0\n\nclass Rect(Shape):\n    def __init__(self, w, h):\n        self.w, self.h = w, h\n    def area(self):\n        return self.w * self.h\n\nclass Square(Rect):\n    def __init__(self, a):\n        super().__init__(a, a)\n\ndef total_area(items):\n    total = 0\n    for it in items:\n        shape = Rect(it[1], it[2]) if it[0] == 'rect' else Square(it[1])\n        total += shape.area()\n    return total"),
+    ],
+}
+
+
+def starter_for(func_name: str, solution: str) -> str:
+    """Стартовый код: сигнатура функции без тела."""
+    for line in solution.splitlines():
+        if line.startswith(f"def {func_name}("):
+            return f"{line}\n    # твой код\n    pass\n"
+    return f"def {func_name}():\n    pass\n"

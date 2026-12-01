@@ -1,0 +1,549 @@
+"""PyMentor — учебный портал: преподавание Python с помощью ИИ.
+Запуск: streamlit run app.py"""
+import json
+
+import pandas as pd
+import plotly.express as px
+import streamlit as st
+
+from core import auth, tutor
+from core.ai import AIClient
+from core.curriculum import STAGES, PASS_MASTERY, MIN_SOLVED
+from core.storage import FirestoreStore, SQLiteStore, github_backup, github_restore
+
+st.set_page_config(page_title="PyMentor — Python с ИИ", page_icon="🐍", layout="wide")
+st.markdown("""<style>
+textarea {font-family: 'JetBrains Mono', Consolas, monospace !important; font-size: 14px !important;}
+div[data-testid="stMetricValue"] {font-size: 1.6rem;}
+</style>""", unsafe_allow_html=True)
+
+
+# ---------------- настройки ----------------
+
+def secret(key, default=None):
+    try:
+        return st.secrets.get(key, default)
+    except Exception:  # noqa: BLE001  (нет secrets.toml)
+        return default
+
+
+@st.cache_resource
+def get_store():
+    fb = secret("firebase")
+    if fb:
+        return FirestoreStore(fb)
+    return SQLiteStore(secret("DB_PATH", "school.db"))
+
+
+@st.cache_resource
+def get_ai():
+    return AIClient(secret("AI_PROVIDER", ""), secret("AI_API_KEY", ""), secret("AI_MODEL", ""))
+
+
+store, ai = get_store(), get_ai()
+GITHUB_CFG = secret("github")
+
+
+def refresh_user():
+    st.session_state.user = store.get("users", st.session_state.user["id"])
+    return st.session_state.user
+
+
+def stage_name(s):
+    return f"{s}. {STAGES[s]['title']}"
+
+
+# ---------------- вход и регистрация ----------------
+
+def auth_page():
+    st.title("🐍 PyMentor")
+    st.caption("Учебный портал: Python с персональным ИИ-наставником")
+    c1, c2, c3 = st.columns(3)
+    c1.info("🧩 **ИИ составляет задания** под уровень каждого ученика")
+    c2.info("✅ **Автопроверка кода** тестами и отзыв ИИ за секунды")
+    c3.info("📊 **Аналитика** по ученику, этапу и всему классу")
+
+    t_login, t_student, t_teacher = st.tabs(["Вход", "Регистрация ученика", "Регистрация учителя"])
+    with t_login:
+        with st.form("login"):
+            u = st.text_input("Логин")
+            p = st.text_input("Пароль", type="password")
+            if st.form_submit_button("Войти", type="primary"):
+                user = auth.login(store, u, p)
+                if user:
+                    st.session_state.user = user
+                    st.rerun()
+                st.error("Неверный логин или пароль")
+    with t_student:
+        with st.form("reg_student"):
+            name = st.text_input("Имя и фамилия")
+            u = st.text_input("Придумайте логин")
+            p = st.text_input("Пароль (от 6 символов)", type="password")
+            code = st.text_input("Код класса (выдаёт учитель)")
+            if st.form_submit_button("Зарегистрироваться", type="primary"):
+                user, err = auth.register(store, u, p, name, "student", class_code=code)
+                if err:
+                    st.error(err)
+                else:
+                    st.session_state.user = user
+                    st.rerun()
+    with t_teacher:
+        with st.form("reg_teacher"):
+            name = st.text_input("ФИО учителя")
+            u = st.text_input("Логин")
+            p = st.text_input("Пароль (от 6 символов)", type="password")
+            tcode = st.text_input("Код учителя", type="password",
+                                  help="Задаётся администратором в secrets (TEACHER_CODE)")
+            if st.form_submit_button("Зарегистрироваться как учитель", type="primary"):
+                user, err = auth.register(store, u, p, name, "teacher", teacher_code=tcode,
+                                          required_teacher_code=secret("TEACHER_CODE", "TEACHER-2026"))
+                if err:
+                    st.error(err)
+                else:
+                    st.session_state.user = user
+                    st.rerun()
+
+
+# ---------------- общие виджеты ----------------
+
+def mastery_chart(stats_df, title="Освоение по этапам"):
+    fig = px.bar(stats_df, x="Этап", y="Освоение, %", range_y=[0, 100], title=title,
+                 color="Освоение, %", color_continuous_scale="RdYlGn", range_color=[0, 100])
+    fig.add_hline(y=PASS_MASTERY, line_dash="dot", annotation_text="порог перехода")
+    fig.update_layout(height=360, coloraxis_showscale=False)
+    st.plotly_chart(fig, width="stretch")
+
+
+def student_dashboard(student, for_teacher=False):
+    stats = tutor.student_stats(store, student)
+    c = st.columns(5)
+    c[0].metric("Этап", stats["current_stage"])
+    c[1].metric("Решено задач", stats["solved"])
+    c[2].metric("Попыток", stats["attempts"])
+    c[3].metric("Средний балл", f"{stats['avg_score']}%")
+    c[4].metric("XP", stats["xp"])
+
+    df = tutor.submissions_df(store, student_id=student["id"])
+    sm = tutor.stage_mastery(df)
+    mdf = pd.DataFrame([{"Этап": stage_name(s), "Освоение, %": v["mastery"], "Решено": v["solved"]}
+                        for s, v in sm.items()])
+    col1, col2 = st.columns(2)
+    with col1:
+        mastery_chart(mdf)
+    with col2:
+        hist = tutor.history_df(store, student["id"])
+        if hist.empty:
+            st.info("Пока нет решений.")
+        else:
+            fig = px.line(hist, x="Дата", y="Балл", markers=True, hover_data=["Задание", "Навык"],
+                          title="Динамика баллов", range_y=[0, 105])
+            fig.update_layout(height=360)
+            st.plotly_chart(fig, width="stretch")
+
+    sk = tutor.skill_table(store, student["id"])
+    if not sk.empty:
+        with st.expander("🧠 Освоение навыков", expanded=for_teacher):
+            st.dataframe(sk, width="stretch", hide_index=True,
+                         column_config={"Освоение, %": st.column_config.ProgressColumn(min_value=0, max_value=100, format="%d%%")})
+    if stats["weak_skills"]:
+        st.warning("Слабые навыки: " + ", ".join(stats["weak_skills"]))
+    return stats
+
+
+# ---------------- ученик ----------------
+
+def student_task_page(student):
+    if not student.get("class_id"):
+        st.warning("Вы не состоите в классе.")
+        return
+    tasks = [t for t in store.find("tasks", student_id=student["id"]) if t.get("status") == "assigned"]
+    tasks.sort(key=lambda t: t["created_at"])
+    st.subheader(f"🧩 Задание · этап {stage_name(student.get('current_stage', 1))}")
+    if not tasks:
+        st.write("Активных заданий нет. ИИ составит новое задание по твоим результатам.")
+        if st.button("✨ Получить новое задание", type="primary"):
+            with st.spinner("ИИ-наставник составляет задание…"):
+                tutor.generate_task(store, ai, student)
+            st.rerun()
+        return
+    if len(tasks) > 1:
+        labels = {f"{t['title']} (этап {t['stage']})": t for t in tasks}
+        task = labels[st.selectbox("Активные задания", list(labels))]
+    else:
+        task = tasks[0]
+
+    badge = "🤖 ИИ" if task["source"] == "ai" else ("👩‍🏫 учитель" if task["source"] == "teacher" else "📚 банк")
+    st.markdown(f"### {task['title']}")
+    st.caption(f"Навык: **{task['skill']}** · сложность {'⭐' * task['difficulty']} · {badge}"
+               + (" · 🔁 повторение" if task.get("is_review") else ""))
+    st.markdown(task["description"])
+    with st.expander("Примеры тестов"):
+        for t in task["tests"][:2]:
+            st.code(f"{task['func_name']}({', '.join(map(repr, t['args']))})  →  {t['expected']!r}", language="python")
+
+    key = f"code_{task['id']}"
+    if key not in st.session_state:
+        st.session_state[key] = task["starter_code"]
+    code = st.text_area("Твой код", height=300, key=key)
+    c1, c2, c3 = st.columns([1, 1, 2])
+    hint_key = f"hint_{task['id']}"
+    level = st.session_state.get(hint_key, 0)
+    if c1.button("✅ Проверить", type="primary"):
+        with st.spinner("Запускаю тесты и анализирую код…"):
+            sub, check, badges, xp, stage_up, student = tutor.submit(store, ai, student, task, code)
+        st.session_state.user = student
+        st.session_state.last_result = {"task_id": task["id"], "sub": sub, "check": check,
+                                        "badges": badges, "xp": xp, "stage_up": stage_up}
+        st.rerun()
+    if c2.button(f"💡 Подсказка ({level}/4)", disabled=level >= 4):
+        st.session_state[hint_key] = level + 1
+        with st.spinner("Наставник думает…"):
+            st.session_state[f"hinttext_{task['id']}"] = tutor.get_hint(ai, task, code, level + 1)
+        st.rerun()
+    if st.session_state.get(f"hinttext_{task['id']}"):
+        st.info(f"💡 Подсказка уровня {level}: " + st.session_state[f"hinttext_{task['id']}"])
+
+    res = st.session_state.get("last_result")
+    if res and res["task_id"] == task["id"]:
+        show_result(res)
+
+
+def show_result(res):
+    sub, check = res["sub"], res["check"]
+    if check["passed"] == check["total"]:
+        st.success(f"🎉 Все тесты пройдены! Балл: **{sub['score']}** · +{res['xp']} XP")
+        st.balloons()
+    else:
+        st.error(f"Пройдено тестов: {check['passed']} из {check['total']} · балл {sub['score']}")
+    if check.get("error"):
+        st.code(check["error"])
+    for f in check.get("failures", [])[:3]:
+        st.write(f"❌ Тест {f['test']}: аргументы `{f['args']}` → ожидалось `{f['expected']!r}`, получено `{f['got']}`")
+    if sub.get("feedback"):
+        st.markdown(f"**🤖 Наставник:** {sub['feedback']}")
+    if sub.get("strengths"):
+        st.markdown("**Сильные стороны:** " + "; ".join(sub["strengths"]))
+    if sub.get("mistakes"):
+        st.markdown("**Над чем поработать:** " + "; ".join(sub["mistakes"]))
+    for b in res["badges"]:
+        st.toast(f"Новое достижение: {b}")
+    if res["stage_up"]:
+        st.success("🚀 Этап пройден! Ты переходишь на следующий этап.")
+
+
+def student_achievements(student):
+    st.subheader("🏆 Достижения")
+    have = {a["code"]: a for a in store.find("achievements", student_id=student["id"])}
+    cols = st.columns(4)
+    for i, (code, (icon, title)) in enumerate(tutor.ACHIEVEMENTS.items()):
+        with cols[i % 4]:
+            if code in have:
+                st.success(f"{icon} **{title}**\n\n{have[code]['created_at'][:10]}")
+            else:
+                st.markdown(f"<div style='opacity:.35;border:1px dashed #999;border-radius:8px;padding:12px'>"
+                            f"🔒 {title}</div>", unsafe_allow_html=True)
+    st.subheader("📜 История решений")
+    hist = tutor.history_df(store, student["id"])
+    st.dataframe(hist.sort_values("Дата", ascending=False) if not hist.empty else hist,
+                 width="stretch", hide_index=True)
+
+
+def mentor_chat(student):
+    st.subheader("💬 Спроси наставника")
+    st.caption("Наставник объясняет темы и помогает разобраться, но не решает задания за тебя.")
+    if not ai.enabled:
+        st.info("ИИ не подключён. Попросите учителя добавить ключ ИИ в настройки портала.")
+        return
+    hist = st.session_state.setdefault("chat", [])
+    for m in hist:
+        st.chat_message(m["role"]).markdown(m["content"])
+    q = st.chat_input("Например: чем список отличается от кортежа?")
+    if q:
+        hist.append({"role": "user", "content": q})
+        st.chat_message("user").markdown(q)
+        context = "\n".join(f"{m['role']}: {m['content']}" for m in hist[-6:])
+        prompt = (f"Ученик на этапе {student.get('current_stage', 1)}. Диалог:\n{context}\n\n"
+                  "Ответь ученику коротко и понятно, с маленьким примером. Не решай за него текущие задания.")
+        with st.spinner("…"):
+            try:
+                ans = ai.chat(prompt, max_tokens=900)
+            except Exception as e:  # noqa: BLE001
+                ans = f"Ошибка ИИ: {e}"
+        hist.append({"role": "assistant", "content": ans})
+        st.chat_message("assistant").markdown(ans)
+
+
+def student_app(page):
+    student = refresh_user()
+    if page == "🏠 Мой прогресс":
+        st.title(f"Привет, {student['full_name']}! 👋")
+        cls = store.get("classes", student["class_id"]) if student.get("class_id") else None
+        st.caption(f"Класс: {cls['name'] if cls else '—'} · Чтобы пройти этап: освоение ≥ {PASS_MASTERY}% и {MIN_SOLVED}+ решённых задач")
+        student_dashboard(student)
+        st.subheader("🧾 Анализ от ИИ-наставника")
+        if st.button("Сформировать мой анализ"):
+            with st.spinner("Анализирую твои результаты…"):
+                st.markdown(tutor.student_report(store, ai, student))
+    elif page == "🧩 Задания":
+        student_task_page(student)
+    elif page == "🏆 Достижения":
+        student_achievements(student)
+    elif page == "💬 Наставник":
+        mentor_chat(student)
+
+
+# ---------------- учитель ----------------
+
+def teacher_classes(teacher):
+    classes = store.find("classes", teacher_id=teacher["id"])
+    st.subheader("🏫 Мои классы")
+    with st.form("new_class", clear_on_submit=True):
+        c1, c2 = st.columns([3, 1])
+        name = c1.text_input("Название класса", placeholder="8 «А», группа Python-1")
+        if c2.form_submit_button("Создать класс", type="primary") and name:
+            store.insert("classes", {"name": name, "teacher_id": teacher["id"], "join_code": auth.join_code()})
+            st.rerun()
+    for cls in classes:
+        students = store.find("users", class_id=cls["id"], role="student")
+        with st.expander(f"**{cls['name']}** · учеников: {len(students)} · код для входа: `{cls['join_code']}`"):
+            st.write("Ученики регистрируются на портале и вводят этот код класса.")
+            if students:
+                st.dataframe(pd.DataFrame([{"Ученик": s["full_name"], "Логин": s["username"],
+                                            "Этап": s.get("current_stage", 1), "XP": s.get("xp", 0),
+                                            "Сложность": s.get("difficulty", 1)} for s in students]),
+                             hide_index=True, width="stretch")
+    return classes
+
+
+def pick_class(teacher):
+    classes = store.find("classes", teacher_id=teacher["id"])
+    if not classes:
+        st.info("Сначала создайте класс в разделе «Классы».")
+        return None
+    names = {c["name"]: c for c in classes}
+    return names[st.sidebar.selectbox("Класс", list(names))]
+
+
+def teacher_class_analytics(cls):
+    st.subheader(f"📊 Аналитика класса {cls['name']}")
+    m = tutor.class_matrix(store, cls["id"])
+    if m.empty:
+        st.info(f"В классе нет учеников. Код для регистрации: `{cls['join_code']}`")
+        return
+    df = tutor.submissions_df(store, class_id=cls["id"])
+    c = st.columns(4)
+    c[0].metric("Учеников", len(m))
+    c[1].metric("Средний этап", f"{m['Этап'].mean():.1f}")
+    c[2].metric("Решений отправлено", len(df))
+    c[3].metric("Средний балл", f"{df['score'].mean():.0f}%" if not df.empty else "—")
+
+    stage_cols = [f"Э{s}" for s in STAGES]
+    heat = m.set_index("Ученик")[stage_cols].astype(float)
+    fig = px.imshow(heat, text_auto=".0f", color_continuous_scale="RdYlGn", zmin=0, zmax=100,
+                    aspect="auto", title="Тепловая карта: освоение этапов (%)")
+    fig.update_layout(height=120 + 35 * len(m))
+    st.plotly_chart(fig, width="stretch")
+
+    col1, col2 = st.columns(2)
+    with col1:
+        sp = tutor.stage_progress_df(store, cls["id"])
+        mastery_chart(sp, "Среднее освоение этапов классом")
+    with col2:
+        fig = px.bar(sp, x="Этап", y="Учеников сейчас на этапе", title="Распределение учеников по этапам")
+        fig.update_layout(height=360)
+        st.plotly_chart(fig, width="stretch")
+
+    st.markdown("**🏆 Рейтинг класса**")
+    st.dataframe(m.sort_values(["Этап", "XP"], ascending=False), hide_index=True, width="stretch")
+    st.download_button("⬇️ Скачать таблицу (CSV)", m.to_csv(index=False).encode("utf-8-sig"),
+                       f"class_{cls['name']}.csv", "text/csv")
+    st.subheader("🤖 ИИ-анализ класса")
+    if st.button("Сформировать анализ класса", type="primary"):
+        with st.spinner("ИИ анализирует весь класс…"):
+            st.markdown(tutor.class_report(store, ai, cls))
+    show_last_report("class", cls["id"])
+
+
+def teacher_stage_analytics(cls):
+    st.subheader("🎯 Анализ по этапам")
+    stage = st.selectbox("Этап", list(STAGES), format_func=stage_name)
+    s = tutor.stage_stats(store, cls["id"], stage)
+    if not s["students"]:
+        st.info("На этом этапе ещё никто не решал задания.")
+        return
+    c = st.columns(3)
+    c[0].metric("Среднее освоение", f"{s['avg']}%")
+    c[1].metric("Готовы идти дальше", len(s["ready"]))
+    c[2].metric("Нужна помощь", len(s["need_help"]))
+    col1, col2 = st.columns(2)
+    with col1:
+        sd = pd.DataFrame([{"Ученик": k, "Освоение, %": v["mastery"], "Решено": v["solved"]} for k, v in s["students"].items()])
+        fig = px.bar(sd.sort_values("Освоение, %"), x="Освоение, %", y="Ученик", orientation="h",
+                     color="Освоение, %", color_continuous_scale="RdYlGn", range_color=[0, 100], title="Ученики на этапе")
+        fig.update_layout(coloraxis_showscale=False, height=120 + 30 * len(sd))
+        st.plotly_chart(fig, width="stretch")
+    with col2:
+        if s["skills"]:
+            fig = px.bar(x=list(s["skills"]), y=list(s["skills"].values()), range_y=[0, 100],
+                         labels={"x": "Навык", "y": "Освоение, %"}, title="Навыки этапа")
+            st.plotly_chart(fig, width="stretch")
+        if s["errors"]:
+            st.markdown("**Типичные ошибки:** " + ", ".join(f"`{k}` × {v}" for k, v in s["errors"].items()))
+    st.markdown(f"✅ Готовы: {', '.join(s['ready']) or '—'}  \n🆘 Нужна помощь: {', '.join(s['need_help']) or '—'}")
+    if st.button("🤖 ИИ-анализ этапа и план мини-урока", type="primary"):
+        with st.spinner("ИИ анализирует этап…"):
+            st.markdown(tutor.stage_report(store, ai, cls, stage))
+
+
+def teacher_student_view(cls):
+    students = store.find("users", class_id=cls["id"], role="student")
+    if not students:
+        st.info("В классе нет учеников.")
+        return
+    names = {f"{s['full_name']} ({s['username']})": s for s in students}
+    student = names[st.selectbox("Ученик", list(names))]
+    st.subheader(f"👤 {student['full_name']}")
+    student_dashboard(student, for_teacher=True)
+
+    t1, t2, t3, t4 = st.tabs(["🤖 ИИ-анализ", "📝 Решения", "🎯 Выдать задание", "⚙️ Управление"])
+    with t1:
+        if st.button("Сформировать анализ ученика", type="primary"):
+            with st.spinner("ИИ анализирует ученика…"):
+                st.markdown(tutor.student_report(store, ai, student))
+        show_last_report("student", student["id"])
+    with t2:
+        subs = sorted(store.find("submissions", student_id=student["id"]), key=lambda x: x["created_at"], reverse=True)
+        for sub in subs[:30]:
+            icon = "✅" if sub["test_score"] >= 1 else "❌"
+            with st.expander(f"{icon} {sub['created_at'][:16].replace('T', ' ')} · {sub['title']} · балл {sub['score']} · попытка {sub.get('attempt', 1)}"):
+                st.code(sub["code"], language="python")
+                st.write(f"Тесты: {sub['passed']}/{sub['total']}. {sub.get('error') or ''}")
+                if sub.get("feedback"):
+                    st.markdown(f"**Отзыв ИИ:** {sub['feedback']}")
+                if sub.get("mistakes"):
+                    st.markdown("**Ошибки:** " + "; ".join(sub["mistakes"]))
+        if not subs:
+            st.info("Решений пока нет.")
+    with t3:
+        note = st.text_area("Пожелание для ИИ (необязательно)",
+                            placeholder="Например: задача про футбол, повторить срезы строк")
+        if st.button("✨ Сгенерировать индивидуальное задание"):
+            with st.spinner("ИИ составляет задание…"):
+                t = tutor.generate_task(store, ai, student, teacher_note=note)
+                store.update("tasks", t["id"], {"source": "teacher" if t["source"] == "offline" else t["source"],
+                                                "teacher_note": note})
+            st.success(f"Задание «{t['title']}» выдано ученику.")
+            with st.expander("Эталонное решение (видит только учитель)"):
+                st.code(t.get("solution", ""), language="python")
+        active = [t for t in store.find("tasks", student_id=student["id"]) if t.get("status") == "assigned"]
+        if active:
+            st.markdown("**Активные задания:** " + ", ".join(t["title"] for t in active))
+    with t4:
+        new_stage = st.selectbox("Изменить этап вручную", list(STAGES), index=student.get("current_stage", 1) - 1,
+                                 format_func=stage_name)
+        new_diff = st.slider("Сложность", 1, 5, student.get("difficulty", 1))
+        if st.button("Сохранить"):
+            store.update("users", student["id"], {"current_stage": new_stage, "difficulty": new_diff})
+            st.success("Сохранено")
+
+
+def show_last_report(scope, target_id):
+    reps = sorted(store.find("reports", scope=scope, target_id=target_id), key=lambda r: r["created_at"])
+    if reps:
+        with st.expander(f"Последний сохранённый анализ ({reps[-1]['created_at'][:16].replace('T', ' ')})"):
+            st.markdown(reps[-1]["text"])
+
+
+def teacher_lesson_plan():
+    st.subheader("📝 План урока с ИИ")
+    topic = st.selectbox("Тема", [stage_name(s) for s in STAGES] + ["Своя тема"])
+    if topic == "Своя тема":
+        topic = st.text_input("Тема урока")
+    age = st.text_input("Возраст / класс", "8 класс, 14 лет")
+    if st.button("Составить план", type="primary") and topic:
+        if not ai.enabled:
+            st.warning("ИИ не подключён — используйте SUPER_PROMPT.md в любом чат-боте с командой [ПЛАН УРОКА].")
+        else:
+            from core.prompts import lesson_plan_prompt
+            with st.spinner("Составляю план…"):
+                st.markdown(ai.chat(lesson_plan_prompt(topic, age), max_tokens=2500))
+    with st.expander("🧠 Супер-промт (для любого чат-бота)"):
+        try:
+            st.markdown(open("SUPER_PROMPT.md", encoding="utf-8").read())
+        except OSError:
+            st.write("Файл SUPER_PROMPT.md не найден.")
+
+
+def teacher_data(teacher):
+    st.subheader("💾 Данные и резервные копии")
+    st.write(f"Хранилище: **{store.name}** · ИИ: **{ai.provider + ' / ' + ai.model if ai.enabled else 'офлайн-режим'}**")
+    data = store.dump()
+    for u in data["users"]:
+        u.pop("password_hash", None)
+    st.download_button("⬇️ Экспорт всех данных (JSON)", json.dumps(data, ensure_ascii=False, indent=1).encode(),
+                       "pymentor_backup.json", "application/json")
+    if GITHUB_CFG:
+        c1, c2 = st.columns(2)
+        if c1.button("☁️ Сохранить копию в GitHub"):
+            try:
+                st.success(f"Сохранено: {github_backup(store, GITHUB_CFG)}")
+            except Exception as e:  # noqa: BLE001
+                st.error(f"Ошибка GitHub: {e}")
+        if c2.button("♻️ Восстановить из GitHub"):
+            try:
+                st.success(f"Восстановлено записей: {github_restore(store, GITHUB_CFG)}")
+            except Exception as e:  # noqa: BLE001
+                st.error(f"Ошибка GitHub: {e}")
+    else:
+        st.info("Чтобы хранить копию данных в GitHub, добавьте раздел [github] в secrets (см. README).")
+
+
+def teacher_app(page):
+    teacher = refresh_user()
+    if page == "🏫 Классы":
+        st.title(f"Кабинет учителя · {teacher['full_name']}")
+        teacher_classes(teacher)
+        return
+    if page == "📝 План урока":
+        teacher_lesson_plan()
+        return
+    if page == "💾 Данные":
+        teacher_data(teacher)
+        return
+    cls = pick_class(teacher)
+    if not cls:
+        return
+    if page == "📊 Класс":
+        teacher_class_analytics(cls)
+    elif page == "🎯 Этапы":
+        teacher_stage_analytics(cls)
+    elif page == "👤 Ученики":
+        teacher_student_view(cls)
+
+
+# ---------------- main ----------------
+
+def main():
+    if "user" not in st.session_state:
+        auth_page()
+        return
+    user = st.session_state.user
+    with st.sidebar:
+        st.markdown(f"## 🐍 PyMentor\n**{user['full_name']}**  \n{'👩‍🏫 Учитель' if user['role'] == 'teacher' else '🎓 Ученик'}")
+        if user["role"] == "teacher":
+            page = st.radio("Меню", ["🏫 Классы", "📊 Класс", "🎯 Этапы", "👤 Ученики", "📝 План урока", "💾 Данные"])
+        else:
+            page = st.radio("Меню", ["🏠 Мой прогресс", "🧩 Задания", "🏆 Достижения", "💬 Наставник"])
+        st.divider()
+        st.caption(("🤖 ИИ: " + ai.provider) if ai.enabled else "📚 Офлайн-режим (без ключа ИИ)")
+        st.caption(f"💾 {store.name}")
+        if st.button("Выйти"):
+            st.session_state.clear()
+            st.rerun()
+    if user["role"] == "teacher":
+        teacher_app(page)
+    else:
+        student_app(page)
+
+
+main()
