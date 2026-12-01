@@ -685,6 +685,10 @@ def admin_settings(admin):
     st.write(f"Код для регистрации учителей: `{secret('TEACHER_CODE', 'TEACHER-2026')}`")
     st.write(f"ИИ: **{ai.provider + ' / ' + ai.model if ai.enabled else 'не подключён (офлайн-режим)'}** · "
              f"Хранилище: **{store.name}**")
+    if st.button("🔌 Проверить подключение ИИ"):
+        with st.spinner("Отправляю тестовый запрос…"):
+            ok, msg = ai.test()
+        (st.success if ok else st.error)(msg)
     if ADMIN_FROM_SECRETS:
         st.info("Пароль администратора задан в secrets (ADMIN_PASSWORD) — меняйте его там.")
     else:

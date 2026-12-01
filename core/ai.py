@@ -10,7 +10,7 @@ from .prompts import SYSTEM_PROMPT
 DEFAULT_MODELS = {
     "anthropic": "claude-sonnet-5-5",
     "openai": "gpt-4o-mini",
-    "gemini": "gemini-2.5-flash",
+    "gemini": "gemini-3.8-flash",
 }
 
 
@@ -33,20 +33,20 @@ class AIClient:
                 "content-type": "application/json"},
                 json={"model": self.model, "max_tokens": max_tokens, "system": SYSTEM_PROMPT,
                       "messages": [{"role": "user", "content": user_prompt}]})
-            r.raise_for_status()
+            _raise(r)
             return "".join(b.get("text", "") for b in r.json()["content"])
         if self.provider == "openai":
-            body = {"model": self.model, "max_tokens": max_tokens,
+            body = {"model": self.model, "max_completion_tokens": max(max_tokens, 4000),
                     "messages": [{"role": "system", "content": SYSTEM_PROMPT},
                                  {"role": "user", "content": user_prompt}]}
             if json_mode:
                 body["response_format"] = {"type": "json_object"}
             r = requests.post("https://api.openai.com/v1/chat/completions", timeout=120,
                               headers={"Authorization": f"Bearer {self.api_key}"}, json=body)
-            r.raise_for_status()
+            _raise(r)
             return r.json()["choices"][0]["message"]["content"]
         # gemini
-        cfg = {"maxOutputTokens": max_tokens}
+        cfg = {"maxOutputTokens": max(max_tokens * 3, 8192)}  # у моделей 3.x «мышление» тоже тратит токены
         if json_mode:
             cfg["responseMimeType"] = "application/json"
         r = requests.post(
@@ -55,11 +55,34 @@ class AIClient:
             json={"system_instruction": {"parts": [{"text": SYSTEM_PROMPT}]},
                   "contents": [{"role": "user", "parts": [{"text": user_prompt}]}],
                   "generationConfig": cfg})
-        r.raise_for_status()
+        _raise(r)
         return "".join(p.get("text", "") for p in r.json()["candidates"][0]["content"]["parts"])
+
+    def test(self):
+        """Проверка подключения: (ok, сообщение)."""
+        if not self.enabled:
+            return False, "ИИ не настроен: добавьте AI_PROVIDER и AI_API_KEY в secrets."
+        try:
+            ans = self.chat('Ответь одним словом: "работает"', max_tokens=50)
+            return True, f"✅ {self.provider} / {self.model}: {ans.strip()[:100]}"
+        except Exception as e:  # noqa: BLE001
+            return False, f"❌ {self.provider} / {self.model}: {e}"
 
     def chat_json(self, user_prompt: str, max_tokens: int = 2500) -> dict:
         return extract_json(self.chat(user_prompt, max_tokens, json_mode=True))
+
+
+def _raise(r):
+    if r.status_code >= 400:
+        try:
+            detail = r.json()
+            detail = detail.get("error", detail)
+            detail = detail.get("message", detail) if isinstance(detail, dict) else detail
+        except ValueError:
+            detail = r.text[:300]
+        hints = {401: "неверный ключ API", 403: "нет доступа (ключ, регион или права)",
+                 404: "модель не найдена — проверьте AI_MODEL", 429: "превышен лимит запросов или нет средств на счёте"}
+        raise RuntimeError(f"HTTP {r.status_code}: {hints.get(r.status_code, 'ошибка сервиса ИИ')}. {detail}")
 
 
 def extract_json(text: str) -> dict:
