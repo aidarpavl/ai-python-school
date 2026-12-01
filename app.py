@@ -27,30 +27,44 @@ def secret(key, default=None):
         return default
 
 
+def code_version() -> str:
+    """Хэш файлов проекта: при любом обновлении кода кэш объектов сбрасывается автоматически."""
+    import hashlib
+    import pathlib
+    h = hashlib.md5()
+    base = pathlib.Path(globals().get("__file__", "app.py")).resolve().parent
+    for f in sorted(base.glob("core/*.py")):
+        h.update(f.read_bytes())
+    return h.hexdigest()
+
+
+CODE_VERSION = code_version()
+
+
 @st.cache_resource
-def get_store():
+def get_store(version: str):
     fb = secret("firebase")
     if fb:
         return FirestoreStore(fb)
     return SQLiteStore(secret("DB_PATH", "school.db"))
 
 
-@st.cache_resource
 def get_ai():
+    # без кэша: объект лёгкий, а изменения ключа в secrets применяются сразу
     return AIClient(secret("AI_PROVIDER", ""), secret("AI_API_KEY", ""), secret("AI_MODEL", ""))
 
 
-store, ai = get_store(), get_ai()
+store, ai = get_store(CODE_VERSION), get_ai()
 GITHUB_CFG = secret("github")
 ADMIN_FROM_SECRETS = bool(secret("ADMIN_PASSWORD"))
 
 
 @st.cache_resource
-def init_admin():
+def init_admin(version: str):
     return auth.ensure_admin(store, secret("ADMIN_USERNAME"), secret("ADMIN_PASSWORD"))
 
 
-init_admin()
+init_admin(CODE_VERSION)
 
 
 def refresh_user():
@@ -687,7 +701,10 @@ def admin_settings(admin):
              f"Хранилище: **{store.name}**")
     if st.button("🔌 Проверить подключение ИИ"):
         with st.spinner("Отправляю тестовый запрос…"):
-            ok, msg = ai.test()
+            if hasattr(ai, "test"):
+                ok, msg = ai.test()
+            else:
+                ok, msg = False, "Файл core/ai.py устарел — загрузите в GitHub все файлы из нового архива."
         (st.success if ok else st.error)(msg)
     if ADMIN_FROM_SECRETS:
         st.info("Пароль администратора задан в secrets (ADMIN_PASSWORD) — меняйте его там.")
