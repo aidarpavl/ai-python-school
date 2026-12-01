@@ -6,7 +6,7 @@ import pandas as pd
 import plotly.express as px
 import streamlit as st
 
-from core import auth, tutor
+from core import auth, lessons, tutor
 from core.ai import AIClient
 from core.curriculum import STAGES, PASS_MASTERY, MIN_SOLVED, starter_for
 from core.storage import FirestoreStore, SQLiteStore, github_backup, github_restore
@@ -541,25 +541,114 @@ def show_last_report(scope, target_id):
             st.markdown(reps[-1]["text"])
 
 
-def teacher_lesson_plan():
-    st.subheader("📝 План урока с ИИ")
-    topic = st.selectbox("Тема", [stage_name(s) for s in STAGES] + ["Своя тема"])
-    if topic == "Своя тема":
-        topic = st.text_input("Тема урока")
-    age = st.text_input("Возраст / класс", "8 класс, 14 лет")
-    lang = st.selectbox("Язык плана", tutor.LANGUAGES)
-    if st.button("Составить план", type="primary") and topic:
-        if not ai.enabled:
-            st.warning("ИИ не подключён — используйте SUPER_PROMPT.md в любом чат-боте с командой [ПЛАН УРОКА].")
-        else:
-            from core.prompts import lesson_plan_prompt
-            with st.spinner("Составляю план…"):
-                st.markdown(ai.chat(f"КОНТЕКСТ: язык ответа — {lang}.\n\n" + lesson_plan_prompt(topic, age), max_tokens=2500))
+def get_lessons(user, refresh=False):
+    """Список планов храним в сессии: при новом входе он загружается заново (в т.ч. из GitHub)."""
+    if refresh or "lessons_cache" not in st.session_state:
+        st.session_state.lessons_cache = lessons.list_all(store, GITHUB_CFG, user)
+    return st.session_state.lessons_cache
+
+
+def open_lesson(item_id):
+    st.session_state.lesson_open_id = item_id
+
+
+def show_lesson(item):
+    try:
+        text = lessons.read(GITHUB_CFG, item)
+    except Exception as e:  # noqa: BLE001
+        st.error(f"Не удалось открыть файл из GitHub: {e}")
+        return
+    with st.container(border=True):
+        c1, c2, c3 = st.columns([4, 1.3, 1.3])
+        c1.markdown(f"#### 📖 {lessons.title_from_md(text, item.get('topic', 'План урока'))}")
+        c1.caption(f"{item.get('created_local', '')} · {item.get('age') or ''} · {item.get('author', '')}")
+        name = (item.get("github_path") or "plan.md").split("/")[-1]
+        c2.download_button("⬇️ Скачать .md", text.encode("utf-8"), name, "text/markdown", key=f"dl_{item['id']}")
+        if item.get("github_url"):
+            c3.link_button("🐙 Открыть в GitHub", item["github_url"])
+        st.markdown(text)
+
+
+def teacher_lesson_plan(user):
+    st.subheader("📝 Планы уроков")
+    if not GITHUB_CFG:
+        st.info("Планы сохраняются в базу портала. Чтобы каждый план сохранялся отдельным файлом в GitHub, "
+                "добавьте раздел [github] в secrets (см. README).")
+    items, gh_error = get_lessons(user)
+
+    # --- составить новый план ---
+    with st.expander("✨ Составить новый план урока", expanded=not items):
+        topic = st.selectbox("Тема", [stage_name(s) for s in STAGES] + ["Своя тема"])
+        if topic == "Своя тема":
+            topic = st.text_input("Тема урока")
+        c1, c2 = st.columns(2)
+        age = c1.text_input("Возраст / класс", "8 класс, 14 лет")
+        lang = c2.selectbox("Язык плана", tutor.LANGUAGES)
+        if st.button("Составить и сохранить план", type="primary") and topic:
+            with st.spinner("Составляю план урока…" if ai.enabled else "ИИ не подключён — составляю план по шаблону…"):
+                try:
+                    text, source = lessons.compose(ai, topic, age, lang)
+                except Exception as e:  # noqa: BLE001
+                    st.error(f"Ошибка ИИ: {e}")
+                    return
+                doc = lessons.save(store, GITHUB_CFG, user, topic, age, lang, text, source)
+            if doc.get("github_url"):
+                st.success(f"✅ План сохранён в GitHub: {doc['github_path']}")
+            elif doc.get("github_error"):
+                st.warning(f"План сохранён в портале, но не в GitHub: {doc['github_error']}")
+            else:
+                st.success("✅ План сохранён в портале.")
+            open_lesson(doc["id"])
+            items, gh_error = get_lessons(user, refresh=True)
+
+    if gh_error:
+        st.warning(f"Не удалось прочитать список из GitHub: {gh_error}")
+
+    # --- открытый план: при новом входе автоматически открывается последний ---
+    if items:
+        if st.session_state.get("lesson_open_id") not in {i["id"] for i in items}:
+            open_lesson(items[0]["id"])
+        current = next(i for i in items if i["id"] == st.session_state.lesson_open_id)
+        show_lesson(current)
+
+    # --- список всех планов ---
+    head, btn = st.columns([4, 1])
+    head.markdown(f"### 📚 Составленные уроки ({len(items)})")
+    if btn.button("🔄 Обновить список"):
+        items, gh_error = get_lessons(user, refresh=True)
+        st.rerun()
+    if not items:
+        st.write("Пока нет сохранённых планов.")
+    query = st.text_input("Поиск по теме или классу", key="lesson_search") if len(items) > 5 else ""
+    for it in items:
+        label = f"{it.get('topic', '')} {it.get('age', '')}"
+        if query and query.lower() not in label.lower():
+            continue
+        c1, c2, c3, c4 = st.columns([1.4, 3.5, 1.6, 1])
+        c1.write(it.get("created_local", "")[:16])
+        c2.write(("▶️ " if it["id"] == st.session_state.get("lesson_open_id") else "") + f"**{it.get('topic', '')}**")
+        c3.write(it.get("age") or ("🐙 из GitHub" if it.get("origin") == "github" else ""))
+        c4.button("Открыть", key=f"open_{it['id']}", on_click=open_lesson, args=(it["id"],))
+
     with st.expander("🧠 Супер-промт (для любого чат-бота)"):
         try:
             st.markdown(open("SUPER_PROMPT.md", encoding="utf-8").read())
         except OSError:
             st.write("Файл SUPER_PROMPT.md не найден.")
+
+
+def latest_lesson_box(user):
+    """На главной учителя: последний план урока открывается сразу после входа."""
+    items, _ = get_lessons(user)
+    if not items:
+        return
+    with st.expander(f"📝 Последний план урока: {items[0].get('topic', '')} ({items[0].get('created_local', '')[:10]})",
+                     expanded=True):
+        try:
+            st.markdown(lessons.read(GITHUB_CFG, items[0]))
+        except Exception as e:  # noqa: BLE001
+            st.warning(f"Не удалось открыть: {e}")
+        st.button("📚 Все планы уроков", on_click=lambda: st.session_state.update(menu="📝 План урока"))
 
 
 def teacher_data(teacher):
@@ -590,10 +679,11 @@ def teacher_app(page):
     teacher = refresh_user()
     if page == "🏫 Классы":
         st.title(f"Кабинет учителя · {teacher['full_name']}")
+        latest_lesson_box(teacher)
         teacher_classes(teacher)
         return
     if page == "📝 План урока":
-        teacher_lesson_plan()
+        teacher_lesson_plan(teacher)
         return
     if page == "💾 Данные":
         teacher_data(teacher)
@@ -734,7 +824,7 @@ def admin_app(page):
     elif page == "💾 Данные":
         teacher_data(admin)
     elif page == "📝 План урока":
-        teacher_lesson_plan()
+        teacher_lesson_plan(admin)
     else:
         cls = pick_class(admin)
         if not cls:
@@ -759,9 +849,10 @@ def main():
         st.markdown(f"## 🐍 PyMentor\n**{user['full_name']}**  \n{role_label}")
         if user["role"] == "admin":
             page = st.radio("Меню", ["👥 Пользователи", "🏫 Все классы", "📊 Класс", "🎯 Этапы", "👤 Ученики",
-                                     "📝 План урока", "💾 Данные", "🔑 Настройки"])
+                                     "📝 План урока", "💾 Данные", "🔑 Настройки"], key="menu")
         elif user["role"] == "teacher":
-            page = st.radio("Меню", ["🏫 Классы", "📊 Класс", "🎯 Этапы", "👤 Ученики", "📝 План урока", "💾 Данные"])
+            page = st.radio("Меню", ["🏫 Классы", "📊 Класс", "🎯 Этапы", "👤 Ученики", "📝 План урока", "💾 Данные"],
+                            key="menu")
         else:
             page = st.radio("Меню", ["🏠 Мой прогресс", "🧩 Задания", "🏆 Достижения", "💬 Наставник"])
         st.divider()

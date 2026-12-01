@@ -11,7 +11,7 @@ import threading
 import uuid
 from datetime import datetime, timezone
 
-COLLECTIONS = ["users", "classes", "tasks", "submissions", "achievements", "reports"]
+COLLECTIONS = ["users", "classes", "tasks", "submissions", "achievements", "reports", "lessons"]
 
 
 def now_iso() -> str:
@@ -164,3 +164,45 @@ def github_restore(store, cfg: dict) -> int:
     data = r.json()
     store.load(data)
     return sum(len(v) for v in data.values())
+
+
+# ---------- Отдельные файлы в GitHub (планы уроков) ----------
+
+def _contents_url(cfg, path):
+    from urllib.parse import quote
+    return f"https://api.github.com/repos/{cfg['repo']}/contents/{quote(path)}"
+
+
+def github_save_file(cfg: dict, path: str, text: str, message: str) -> str:
+    """Создаёт или обновляет файл в репозитории. Возвращает ссылку на файл."""
+    requests, headers = _gh(cfg)
+    url, branch = _contents_url(cfg, path), cfg.get("branch", "main")
+    body = {"message": message, "branch": branch,
+            "content": base64.b64encode(text.encode("utf-8")).decode()}
+    r = requests.get(url, headers=headers, params={"ref": branch}, timeout=20)
+    if r.status_code == 200:
+        body["sha"] = r.json().get("sha")
+    r = requests.put(url, headers=headers, json=body, timeout=30)
+    r.raise_for_status()
+    return r.json()["content"]["html_url"]
+
+
+def github_list_dir(cfg: dict, folder: str) -> list:
+    """Список файлов папки: [{name, path, html_url}]. Нет папки — пустой список."""
+    requests, headers = _gh(cfg)
+    r = requests.get(_contents_url(cfg, folder), headers=headers,
+                     params={"ref": cfg.get("branch", "main")}, timeout=20)
+    if r.status_code == 404:
+        return []
+    r.raise_for_status()
+    return [{"name": f["name"], "path": f["path"], "html_url": f["html_url"]}
+            for f in r.json() if f.get("type") == "file"]
+
+
+def github_read_file(cfg: dict, path: str) -> str:
+    requests, headers = _gh(cfg)
+    headers = dict(headers, Accept="application/vnd.github.raw+json")
+    r = requests.get(_contents_url(cfg, path), headers=headers,
+                     params={"ref": cfg.get("branch", "main")}, timeout=20)
+    r.raise_for_status()
+    return r.content.decode("utf-8")

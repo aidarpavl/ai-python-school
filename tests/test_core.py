@@ -132,3 +132,42 @@ def test_diagnostic_and_review(tmp_path):
     df = tutor.submissions_df(store, student_id=st["id"])
     stage, skill, is_review = tutor.pick_target(st, df)
     assert is_review and stage <= st["current_stage"]
+
+
+def test_lessons_github(tmp_path, monkeypatch):
+    from core import lessons
+    repo = {}  # подставной GitHub: path -> text
+    monkeypatch.setattr(lessons, "github_save_file",
+                        lambda cfg, path, text, msg: repo.__setitem__(path, text) or f"https://github.com/x/{path}")
+    monkeypatch.setattr(lessons, "github_list_dir", lambda cfg, folder: [
+        {"name": p.split("/")[-1], "path": p, "html_url": "u"} for p in repo if p.startswith(folder + "/")])
+    monkeypatch.setattr(lessons, "github_read_file", lambda cfg, path: repo[path])
+    cfg = {"token": "t", "repo": "x/y"}
+    store = SQLiteStore(str(tmp_path / "l.db"))
+    t, _ = auth.register(store, "teach", "secret1", "Учитель Асель", "teacher")
+    assert lessons.slug("8 «А» класс, Словари") == "8-a-klass-slovari"
+    text, src = lessons.compose(AIClient(), "5. Списки и словари", "8 класс", "Русский")
+    assert src == "template" and "Частота слов" in text
+    doc = lessons.save(store, cfg, t, "5. Списки и словари", "8 класс", "Русский", text, src)
+    assert doc["github_url"] and doc["github_path"].startswith("lessons/") and doc["github_path"].endswith(".md")
+    assert "Учитель Асель" in repo[doc["github_path"]]
+    # файл, который есть только в GitHub (база стёрлась после перезапуска)
+    repo["lessons/2026-11-30_0900_7-klass_tsikly.md"] = "# План урока: Циклы\n\nтекст"
+    items, err = lessons.list_all(store, cfg, t)
+    assert err is None and len(items) == 2 and items[0]["id"] == doc["id"]  # новейший первым
+    gh_item = items[1]
+    assert gh_item["origin"] == "github" and gh_item["created_local"] == "2026-11-30 09:00:00"
+    assert lessons.read(cfg, gh_item).startswith("# План урока: Циклы")
+    # без GitHub — только база
+    doc2 = lessons.save(store, None, t, "Тема", "9 класс", "English", "plan", "ai")
+    assert doc2["github_url"] is None and len(lessons.list_all(store, None, t)[0]) == 2
+
+
+def test_lessons_same_minute(tmp_path):
+    from core import lessons
+    store = SQLiteStore(str(tmp_path / "m.db"))
+    t, _ = auth.register(store, "teach", "secret1", "T", "teacher")
+    a = lessons.save(store, None, t, "Циклы", "8", "Русский", "1", "ai")
+    b = lessons.save(store, None, t, "Циклы", "8", "Русский", "2", "ai")
+    assert a["github_path"] != b["github_path"] or a["sort_key"] != b["sort_key"]
+    assert lessons.list_all(store, None, t)[0][0]["id"] == b["id"]
