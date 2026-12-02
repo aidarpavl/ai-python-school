@@ -222,3 +222,90 @@ def test_bridge_inject():
     assert out.index("PyMentor") < out.index("var a=1")
     assert inject("<p>plain</p>").startswith(BRIDGE)
     assert "<head>" in inject("<html><body>z</body></html>")
+
+
+def test_journal(tmp_path):
+    from datetime import date
+    from core import journal, trainers
+    store = SQLiteStore(str(tmp_path / "j.db"))
+    t, _ = auth.register(store, "teach", "secret1", "Мұғалім", "teacher")
+    cls = store.insert("classes", {"name": "8А", "teacher_id": t["id"], "join_code": "JRN111"})
+    st, _ = auth.register(store, "aliya", "secret1", "Әлия", "student", class_code="JRN111")
+    st2, _ = auth.register(store, "timur", "secret1", "Тимур", "student", class_code="JRN111")
+    ai = AIClient()
+    # ученик решает задачу -> автооценка 5 + события «задача», «достижение»
+    task = tutor.generate_task(store, ai, st)
+    sol = next(b["solution"] for b in OFFLINE_BANK[1] if b["title"] == task["title"])
+    tutor.submit(store, ai, st, task, sol)
+    day = journal.today()
+    cell = store.get("journal", f"j_{st['id']}_{day}")
+    assert cell["grade"] == "5" and cell["source"] == "auto" and cell["class_id"] == cls["id"]
+    kinds = {e["kind"] for e in store.find("journal_events", student_id=st["id"])}
+    assert {"task", "achievement"} <= kinds
+    # слабый тренажёр в тот же день -> средний балл падает: (100 + 40) / 2 = 70 -> 4
+    tutor.save_trainer_result(store, st, trainers.TRAINERS[0], {"attempt": "z", "correct": 4, "total": 10})
+    assert store.get("journal", f"j_{st['id']}_{day}")["grade"] == "4"
+    # учитель исправляет -> приоритет учителя, автоматика не перезаписывает
+    journal.set_cell(store, cls["id"], st, day, "5", "Мұғалім")
+    tutor.save_trainer_result(store, st, trainers.TRAINERS[0], {"attempt": "z2", "correct": 0, "total": 10})
+    assert store.get("journal", f"j_{st['id']}_{day}")["grade"] == "5"
+    journal.set_cell(store, cls["id"], st2, day, "н", "Мұғалім")
+    df, dates, topics, students, cells = journal.grid(store, cls["id"], date.fromisoformat(day), date.fromisoformat(day))
+    assert dates == [day] and df.at[st["id"], day] == "5" and df.at[st2["id"], day] == "н"
+    assert df.at[st2["id"], "Н"] == 1 and df.at[st["id"], "🏆"] >= 1
+    # вернуть автооценку: (100 + 40 + 0) / 3 = 47 -> 2
+    assert journal.reset_cell_to_auto(store, st, day)["grade"] == "2"
+    # дни уроков и повторный пересчёт без дублей событий
+    journal.add_lesson_day(store, cls["id"], "2026-12-01", "Санау жүйесі")
+    n_events = len(store.all("journal_events"))
+    journal.rebuild(store, cls["id"])
+    assert len(store.all("journal_events")) == n_events  # живые события и пересчёт используют одни id
+    journal.rebuild(store, cls["id"])
+    assert len(store.all("journal_events")) == n_events
+    g, ev = journal.student_journal(store, st["id"])
+    assert g and ev
+
+
+def test_firestore_store_full_flow():
+    """Весь сценарий портала на Firestore (имитация): совместимость и экономия чтений."""
+    from core import journal, trainers
+    from core.storage import FirestoreStore, firebase_config
+    from tests.fake_firestore import FakeDB
+    db = FakeDB()
+    store = FirestoreStore({"project_id": "demo"}, client=db)
+    auth.ensure_admin(store)
+    t, _ = auth.register(store, "teach", "secret1", "T", "teacher")
+    cls = store.insert("classes", {"name": "8А", "teacher_id": t["id"], "join_code": "FBS111"})
+    st, _ = auth.register(store, "dias", "secret1", "Диас", "student", class_code="FBS111")
+    ai = AIClient()
+    for _ in range(3):
+        st = store.get("users", st["id"])
+        task = tutor.generate_task(store, ai, st)
+        sol = next(b["solution"] for b in OFFLINE_BANK[task["stage"]] if b["title"] == task["title"])
+        *_, st = tutor.submit(store, ai, st, task, sol)
+    tutor.save_trainer_result(store, st, trainers.TRAINERS[0], {"attempt": "q", "correct": 9, "total": 10})
+    assert store.get("users", st["id"])["current_stage"] == 2
+    assert store.get("journal", f"j_{st['id']}_{journal.today()}")["grade"] == "5"
+    reads_before = db.reads
+    for _ in range(20):  # 20 открытий тяжёлых страниц аналитики
+        tutor.class_matrix(store, cls["id"]); tutor.stage_progress_df(store, cls["id"])
+        tutor.student_stats(store, st); journal.grid(store, cls["id"], __import__("datetime").date(2026, 1, 1),
+                                                     __import__("datetime").date(2030, 1, 1))
+    assert db.reads == reads_before, "аналитика не должна читать Firestore повторно"
+    # данные действительно лежат в Firestore: новый процесс читает их заново
+    store2 = FirestoreStore({"project_id": "demo"}, client=db)
+    assert auth.login(store2, "dias", "secret1")["current_stage"] == 2
+    assert len(store2.find("journal_events", student_id=st["id"])) >= 3
+    # перенос SQLite -> Firestore
+    import tempfile, os
+    sq = SQLiteStore(os.path.join(tempfile.mkdtemp(), "m.db"))
+    sq.load(store2.dump())
+    db2 = FakeDB(); fs = FirestoreStore({}, client=db2)
+    assert fs.load(sq.dump()) == sum(len(v) for v in sq.dump().values())
+    assert auth.login(fs, "dias", "secret1") and auth.login(fs, "admin", auth.DEFAULT_ADMIN_PASSWORD)
+    # ключ: целый JSON и раздел [firebase] с \\n в виде текста
+    cfg = firebase_config(lambda k, d=None: {"FIREBASE_JSON": '{"project_id": "p", "private_key": "A\\\\nB"}'}.get(k, d))
+    assert cfg["project_id"] == "p" and cfg["private_key"] == "A\nB"
+    cfg = firebase_config(lambda k, d=None: {"firebase": {"project_id": "p2", "private_key": "X\\nY"}}.get(k, d))
+    assert cfg["private_key"] == "X\nY"
+    assert firebase_config(lambda k, d=None: d) is None

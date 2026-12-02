@@ -9,10 +9,10 @@ import streamlit as st
 import pathlib
 
 
-from core import auth, lessons, trainer_component, trainers, tutor
+from core import auth, journal, lessons, trainer_component, trainers, tutor
 from core.ai import AIClient
 from core.curriculum import STAGES, PASS_MASTERY, MIN_SOLVED, starter_for
-from core.storage import FirestoreStore, SQLiteStore, github_backup, github_restore
+from core.storage import COLLECTIONS, FirestoreStore, SQLiteStore, firebase_config, github_backup, github_restore
 
 st.set_page_config(page_title="PyMentor — Python с ИИ", page_icon="🐍", layout="wide")
 st.markdown("""<style>
@@ -46,9 +46,11 @@ CODE_VERSION = code_version()
 
 @st.cache_resource
 def get_store(version: str):
-    fb = secret("firebase")
+    fb = firebase_config(secret)
     if fb:
-        return FirestoreStore(fb)
+        store_ = FirestoreStore(fb)
+        store_.get("users", "_ping_")  # первое чтение: проверяем ключ и доступ сразу
+        return store_
     return SQLiteStore(secret("DB_PATH", "school.db"))
 
 
@@ -57,7 +59,14 @@ def get_ai():
     return AIClient(secret("AI_PROVIDER", ""), secret("AI_API_KEY", ""), secret("AI_MODEL", ""))
 
 
-store, ai = get_store(CODE_VERSION), get_ai()
+try:
+    store = get_store(CODE_VERSION)
+except Exception as _e:  # noqa: BLE001
+    st.error("❌ Не удалось подключиться к Firebase. Проверьте ключ в Secrets "
+             "(FIREBASE_JSON или раздел [firebase]) и что база Firestore создана в консоли Firebase.\n\n"
+             f"Подробности: {type(_e).__name__}: {str(_e)[:400]}")
+    st.stop()
+ai = get_ai()
 GITHUB_CFG = secret("github")
 ADMIN_FROM_SECRETS = bool(secret("ADMIN_PASSWORD"))
 
@@ -666,9 +675,30 @@ def teacher_data(teacher):
     st.subheader("💾 Данные и резервные копии")
     st.write(f"Хранилище: **{store.name}** · ИИ: **{ai.provider + ' / ' + ai.model if ai.enabled else 'офлайн-режим'}**")
     data = store.dump()
-    for u in data["users"]:
+    if teacher["role"] == "admin":
+        st.markdown("#### 🔁 Перенос данных (например, из SQLite в Firebase)")
+        st.caption("1) До переключения: скачайте полную копию. 2) Подключите Firebase в Secrets. "
+                   "3) Войдите как администратор и загрузите файл сюда — ученики, оценки, журнал и пароли сохранятся.")
+        st.download_button("⬇️ Полная копия для переноса (с паролями, хранить в тайне!)",
+                           json.dumps(data, ensure_ascii=False).encode(), "pymentor_full_backup.json",
+                           "application/json", type="primary")
+        up = st.file_uploader("⬆️ Загрузить копию в текущее хранилище", type=["json"])
+        if up is not None and st.button(f"Загрузить в {store.name}"):
+            try:
+                payload = json.loads(up.getvalue().decode("utf-8"))
+                unknown = set(payload) - set(COLLECTIONS)
+                with st.spinner("Переношу данные…"):
+                    n = store.load(payload)
+                st.success(f"✅ Перенесено записей: {n}" + (f" (пропущены разделы: {', '.join(unknown)})" if unknown else ""))
+                st.session_state.clear()
+                st.info("Войдите заново.")
+            except Exception as e:  # noqa: BLE001
+                st.error(f"Не удалось загрузить: {e}")
+        st.divider()
+    safe = {k: [dict(d) for d in v] for k, v in data.items()}
+    for u in safe["users"]:
         u.pop("password_hash", None)
-    st.download_button("⬇️ Экспорт всех данных (JSON)", json.dumps(data, ensure_ascii=False, indent=1).encode(),
+    st.download_button("⬇️ Экспорт всех данных (JSON, без паролей)", json.dumps(safe, ensure_ascii=False, indent=1).encode(),
                        "pymentor_backup.json", "application/json")
     if GITHUB_CFG:
         c1, c2 = st.columns(2)
@@ -708,6 +738,139 @@ def teacher_app(page):
         teacher_stage_analytics(cls)
     elif page == "👤 Ученики":
         teacher_student_view(cls)
+
+
+# ---------------- Журнал ----------------
+
+def teacher_journal_page(user, cls):
+    st.title(f"📒 Журнал · {cls['name']}")
+    st.caption("Оценки ставятся **автоматически** по результатам заданий и тренажёров за день "
+               "(≥85% → 5, ≥70% → 4, ≥50% → 3, иначе 2). Любую ячейку можно изменить — "
+               "правка **сохраняется сразу**, без кнопки. «н» — отсутствовал. Ручная оценка учителя "
+               "не перезаписывается автоматикой.")
+    today = pd.Timestamp(journal.today()).date()
+    c1, c2, c3 = st.columns([2, 2, 1.2])
+    period = c1.date_input("Период", (today - pd.Timedelta(days=13), today), format="DD.MM.YYYY")
+    start, end = (period if isinstance(period, (list, tuple)) and len(period) == 2 else (today, today))
+    with c2.popover("➕ Добавить дату урока"):
+        with st.form("add_day", clear_on_submit=True):
+            d = st.date_input("Дата", today, format="DD.MM.YYYY")
+            topic = st.text_input("Тема урока")
+            if st.form_submit_button("Добавить", type="primary"):
+                journal.add_lesson_day(store, cls["id"], d.isoformat(), topic)
+                st.rerun()
+    if c3.button("🔄 Пересчитать", help="Заполнить журнал по всем ранее накопленным результатам"):
+        with st.spinner("Пересчитываю…"):
+            n = journal.rebuild(store, cls["id"])
+        st.toast(f"Обновлено ячеек: {n}")
+
+    df, dates, topics, students, cells = journal.grid(store, cls["id"], start, end)
+    if df.empty:
+        st.info(f"В классе нет учеников. Код для регистрации: `{cls['join_code']}`")
+        return
+    if not dates:
+        st.info("За выбранный период нет ни оценок, ни уроков. Добавьте дату урока или дождитесь, "
+                "когда ученики решат задания — оценки появятся сами.")
+    labels = {d: pd.Timestamp(d).strftime("%d.%m") for d in dates}
+    if len(set(labels.values())) < len(labels):  # период длиннее года
+        labels = {d: pd.Timestamp(d).strftime("%d.%m.%y") for d in dates}
+    view = df.rename(columns=labels)
+    col_cfg = {"Оқушы / Ученик": st.column_config.TextColumn(disabled=True, width="medium"),
+               "Орташа": st.column_config.NumberColumn("Орташа", disabled=True, format="%.2f"),
+               "Н": st.column_config.NumberColumn("Н", disabled=True, help="Пропуски"),
+               "🏆": st.column_config.NumberColumn("🏆", disabled=True, help="Достижений")}
+    for d, lab in labels.items():
+        auto = sum(1 for (sid, dd), c in cells.items() if dd == d and c.get("source") == "auto")
+        col_cfg[lab] = st.column_config.SelectboxColumn(
+            lab, options=journal.GRADE_OPTIONS, width="small",
+            help=(topics.get(d) or "Тема не указана") + (f" · автооценок: {auto}" if auto else ""))
+    edited = st.data_editor(view, column_config=col_cfg, hide_index=True, width="stretch",
+                            key=f"journal_{cls['id']}_{start}_{end}_{'-'.join(dates)}")
+
+    # --- автосохранение изменённых ячеек ---
+    saved = 0
+    for d, lab in labels.items():
+        for sid in df.index:
+            old, new = cell_str(view.at[sid, lab]), cell_str(edited.at[sid, lab])
+            if new != old:
+                journal.set_cell(store, cls["id"], students[sid], d, new, user["full_name"])
+                saved += 1
+    if saved:
+        st.toast(f"💾 Сохранено автоматически: {saved}")
+        st.rerun()
+
+    if topics:
+        st.caption("Темы уроков: " + " · ".join(f"**{labels.get(d, d)}** {t}" for d, t in sorted(topics.items()) if t))
+    st.download_button("⬇️ Скачать журнал (CSV)", view.to_csv(index=False).encode("utf-8-sig"),
+                       f"journal_{cls['name']}_{start}_{end}.csv", "text/csv")
+
+    with st.expander("↩️ Вернуть автооценку"):
+        names = {s["full_name"]: s for s in students.values()}
+        r1, r2, r3 = st.columns([2, 1.5, 1])
+        who = r1.selectbox("Ученик", list(names), key="reset_who")
+        when = r2.date_input("Дата", today, format="DD.MM.YYYY", key="reset_when")
+        if r3.button("Вернуть"):
+            journal.reset_cell_to_auto(store, names[who], when.isoformat())
+            st.success("Ручная отметка удалена, оценка пересчитана автоматически.")
+
+    st.subheader("📜 Лента событий класса")
+    events = [e for e in store.find("journal_events", class_id=cls["id"])
+              if start.isoformat() <= e.get("date", "") <= end.isoformat()]
+    kinds = st.multiselect("Показать", list(journal.EVENT_KINDS), default=list(journal.EVENT_KINDS),
+                           format_func=lambda k: journal.EVENT_KINDS[k])
+    events = sorted((e for e in events if e["kind"] in kinds), key=lambda e: e["created_at"], reverse=True)
+    if events:
+        st.dataframe(events_table(events, with_student=True), hide_index=True, width="stretch")
+    else:
+        st.write("Событий за период нет.")
+
+
+def cell_str(v) -> str:
+    if v is None or (isinstance(v, float) and pd.isna(v)):
+        return ""
+    return str(v).strip()
+
+
+def events_table(events, with_student=False):
+    rows = []
+    for e in events:
+        row = {"Дата": pd.Timestamp(e["date"]).strftime("%d.%m.%Y"), "Тип": journal.EVENT_KINDS.get(e["kind"], e["kind"]),
+               "Событие": e["text"]}
+        if with_student:
+            row = {"Дата": row["Дата"], "Ученик": e.get("student_name", ""), **{k: v for k, v in row.items() if k != "Дата"}}
+        rows.append(row)
+    return pd.DataFrame(rows)
+
+
+def student_journal_page(student):
+    st.title("📒 Менің журналым · Мой журнал")
+    grades, events = journal.student_journal(store, student["id"])
+    marks = [int(g["grade"]) for g in grades if g.get("grade")]
+    c = st.columns(4)
+    c[0].metric("Орташа баға · Средняя", f"{sum(marks) / len(marks):.2f}" if marks else "—")
+    c[1].metric("Бағалар · Оценок", len(marks))
+    c[2].metric("Жетістіктер · Достижений", sum(1 for e in events if e["kind"] == "achievement"))
+    c[3].metric("Пропусков", sum(1 for g in grades if g.get("attendance") == "н"))
+    st.subheader("📝 Бағалар · Оценки")
+    if grades:
+        st.dataframe(pd.DataFrame([{
+            "Дата": pd.Timestamp(g["date"]).strftime("%d.%m.%Y"),
+            "Баға": g.get("grade") or ("н" if g.get("attendance") == "н" else "—"),
+            "Нәтиже, %": g.get("percent"), "Жұмыс саны": g.get("items"),
+            "Кім қойды": "мұғалім" if g.get("source") == "teacher" else "авто"} for g in grades]),
+            hide_index=True, width="stretch")
+        if len(marks) >= 2:
+            gdf = pd.DataFrame([{"Дата": g["date"], "Баға": int(g["grade"])} for g in reversed(grades) if g.get("grade")])
+            fig = px.line(gdf, x="Дата", y="Баға", markers=True, range_y=[1.5, 5.5], title="Бағалар динамикасы")
+            fig.update_layout(height=300)
+            st.plotly_chart(fig, width="stretch")
+    else:
+        st.info("Бағалар әлі жоқ. Тапсырма немесе тренажер орында — баға автоматты түрде қойылады.")
+    st.subheader("🏆 Жетістіктер мен оқиғалар · Достижения и события")
+    if events:
+        st.dataframe(events_table(events), hide_index=True, width="stretch")
+    else:
+        st.write("Әзірге оқиғалар жоқ.")
 
 
 # ---------------- Digital Auditor ----------------
@@ -914,6 +1077,24 @@ def admin_settings(admin):
     st.write(f"Код для регистрации учителей: `{secret('TEACHER_CODE', 'TEACHER-2026')}`")
     st.write(f"ИИ: **{ai.provider + ' / ' + ai.model if ai.enabled else 'не подключён (офлайн-режим)'}** · "
              f"Хранилище: **{store.name}**")
+    if st.button("🗄️ Проверить хранилище"):
+        try:
+            counts = {c: len(store.all(c)) for c in COLLECTIONS}
+            st.success(f"✅ {store.name}" + (f" · проект `{store.project_id}`" if getattr(store, "project_id", "") else ""))
+            st.dataframe(pd.DataFrame([{"Коллекция": k, "Записей": v} for k, v in counts.items()]),
+                         hide_index=True)
+            if isinstance(store, FirestoreStore):
+                st.caption(f"Прочитано документов из Firestore с момента запуска сервера: {store.reads} "
+                           "(бесплатно — 50 000 в день; данные кэшируются в памяти).")
+            else:
+                st.warning("Используется SQLite: на Streamlit Cloud файл базы стирается при перезапуске. "
+                           "Подключите Firebase, чтобы журнал и результаты не пропадали.")
+        except Exception as e:  # noqa: BLE001
+            st.error(f"❌ Ошибка хранилища: {e}")
+    if isinstance(store, FirestoreStore) and st.button("🔄 Перечитать данные из Firebase",
+                                                      help="Нужно, только если данные меняли вручную в консоли Firebase"):
+        store.refresh()
+        st.success("Кэш сброшен — данные будут прочитаны заново.")
     if st.button("🔌 Проверить подключение ИИ"):
         with st.spinner("Отправляю тестовый запрос…"):
             if hasattr(ai, "test"):
@@ -974,12 +1155,13 @@ def main():
         st.markdown(f"## 🐍 PyMentor\n**{user['full_name']}**  \n{role_label}")
         if user["role"] == "admin":
             page = st.radio("Меню", ["👥 Пользователи", "🏫 Все классы", "📊 Класс", "🎯 Этапы", "👤 Ученики",
-                                     "📝 План урока", "🧪 Digital Auditor", "💾 Данные", "🔑 Настройки"], key="menu")
+                                     "📒 Журнал", "📝 План урока", "🧪 Digital Auditor", "💾 Данные", "🔑 Настройки"], key="menu")
         elif user["role"] == "teacher":
-            page = st.radio("Меню", ["🏫 Классы", "📊 Класс", "🎯 Этапы", "👤 Ученики", "📝 План урока", "🧪 Digital Auditor", "💾 Данные"],
+            page = st.radio("Меню", ["🏫 Классы", "📒 Журнал", "📊 Класс", "🎯 Этапы", "👤 Ученики", "📝 План урока", "🧪 Digital Auditor",
+                             "💾 Данные"],
                             key="menu")
         else:
-            page = st.radio("Меню", ["🏠 Мой прогресс", "🧩 Задания", "🧪 Digital Auditor", "🏆 Достижения", "💬 Наставник"],
+            page = st.radio("Меню", ["🏠 Мой прогресс", "🧩 Задания", "🧪 Digital Auditor", "📒 Журнал", "🏆 Достижения", "💬 Наставник"],
                             key="menu")
         st.divider()
         st.caption(("🤖 ИИ: " + ai.provider) if ai.enabled else "📚 Офлайн-режим (без ключа ИИ)")
@@ -995,6 +1177,13 @@ def main():
             st.rerun()
     if page == "🧪 Digital Auditor":
         digital_auditor_page(user)
+    elif page == "📒 Журнал":
+        if user["role"] == "student":
+            student_journal_page(user)
+        else:
+            cls = pick_class(user)
+            if cls:
+                teacher_journal_page(user, cls)
     elif user["role"] == "admin":
         admin_app(page)
     elif user["role"] == "teacher":

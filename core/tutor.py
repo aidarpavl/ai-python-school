@@ -4,7 +4,7 @@ from collections import Counter, defaultdict
 
 import pandas as pd
 
-from . import prompts
+from . import journal, prompts
 from .checker import run_tests, validate_task
 from .curriculum import MIN_SOLVED, OFFLINE_BANK, PASS_MASTERY, STAGES, starter_for
 
@@ -190,6 +190,12 @@ def run_diagnostic(store, ai, student, codes: dict) -> dict:
     result["results"] = results
     store.update("users", student["id"], {"current_stage": result["start_stage"], "difficulty": 1,
                                            "diagnosed": True, "diagnostic": result})
+    try:
+        journal.log_event(store, student, "diagnostic",
+                          f"Диагностика: стартовый этап {result['start_stage']}", result["start_stage"])
+        journal.auto_update(store, student)
+    except Exception:  # noqa: BLE001
+        pass
     return result
 
 
@@ -305,6 +311,18 @@ def submit(store, ai, student, task, code):
         student = store.update("users", student["id"], {"xp": student.get("xp", 0) + gained_xp})
     student, stage_up = maybe_advance(store, student)
     new_badges = award_achievements(store, student, task, attempts, test_score)
+    # --- журнал: автосохранение ---
+    try:
+        journal.auto_update(store, student)
+        if gained_xp:
+            journal.log_event(store, student, "task", f"Решена задача «{task['title']}» (этап {task['stage']})",
+                              score, event_id=f"evs_{task['id']}")
+        if stage_up:
+            new_stage = student.get("current_stage", 1)
+            journal.log_event(store, student, "stage", f"Переход на этап {new_stage}: {STAGES[new_stage]['title']}",
+                              new_stage, event_id=f"evst_{student['id']}_{new_stage}")
+    except Exception:  # noqa: BLE001  журнал не должен ломать проверку решения
+        pass
     return sub, check, new_badges, gained_xp, stage_up, student
 
 
@@ -346,8 +364,9 @@ def award_achievements(store, student, task, attempts, test_score):
     for code, ok in checks.items():
         if ok and code not in have:
             icon, title = ACHIEVEMENTS[code]
-            store.insert("achievements", {"student_id": student["id"], "code": code,
-                                          "title": f"{icon} {title}"})
+            a = store.insert("achievements", {"student_id": student["id"], "code": code,
+                                              "title": f"{icon} {title}"})
+            journal.log_event(store, student, "achievement", a["title"], event_id=f"eva_{a['id']}")
             earned.append(f"{icon} {title}")
     return earned
 
@@ -481,7 +500,14 @@ def save_trainer_result(store, student, trainer: dict, value: dict, source=None)
            "details": str(value.get("details", ""))[:500], "source": source or value.get("source", "auto"),
            "seconds": int(value.get("seconds") or 0), "attempt": attempt,
            "created_at": (prev or {}).get("created_at") or now_iso(), "updated_at": now_iso()}
-    return store.insert("trainer_results", doc)
+    doc = store.insert("trainer_results", doc)
+    try:
+        journal.auto_update(store, student)
+        journal.log_event(store, student, "trainer", f"{trainer['title']}: {correct}/{total}", doc["percent"],
+                          event_id=f"evt_{doc_id}")
+    except Exception:  # noqa: BLE001
+        pass
+    return doc
 
 
 def trainer_results_df(store, student_id=None, class_id=None) -> pd.DataFrame:
