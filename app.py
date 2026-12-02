@@ -6,7 +6,10 @@ import pandas as pd
 import plotly.express as px
 import streamlit as st
 
-from core import auth, lessons, tutor
+import pathlib
+
+
+from core import auth, lessons, trainer_component, trainers, tutor
 from core.ai import AIClient
 from core.curriculum import STAGES, PASS_MASTERY, MIN_SOLVED, starter_for
 from core.storage import FirestoreStore, SQLiteStore, github_backup, github_restore
@@ -433,6 +436,7 @@ def teacher_class_analytics(cls):
     st.dataframe(m.sort_values(["Этап", "XP"], ascending=False), hide_index=True, width="stretch")
     st.download_button("⬇️ Скачать таблицу (CSV)", m.to_csv(index=False).encode("utf-8-sig"),
                        f"class_{cls['name']}.csv", "text/csv")
+    class_trainer_section(cls)
     st.subheader("🤖 ИИ-анализ класса")
     if st.button("Сформировать анализ класса", type="primary"):
         with st.spinner("ИИ анализирует весь класс…"):
@@ -481,7 +485,14 @@ def teacher_student_view(cls):
     st.subheader(f"👤 {student['full_name']}")
     student_dashboard(student, for_teacher=True)
 
-    t1, t2, t3, t4 = st.tabs(["🤖 ИИ-анализ", "📝 Решения", "🎯 Выдать задание", "⚙️ Управление"])
+    t1, t2, t5, t3, t4 = st.tabs(["🤖 ИИ-анализ", "📝 Решения", "🧪 Тренажёры", "🎯 Выдать задание", "⚙️ Управление"])
+    with t5:
+        tdf = tutor.trainer_results_df(store, student_id=student["id"])
+        if tdf.empty:
+            st.info("Ученик ещё не проходил тренажёры Digital Auditor.")
+        else:
+            st.dataframe(tutor.trainer_summary(tdf), hide_index=True, width="stretch")
+            st.dataframe(trainer_attempts_table(tdf), hide_index=True, width="stretch")
     with t1:
         if st.button("Сформировать анализ ученика", type="primary"):
             with st.spinner("ИИ анализирует ученика…"):
@@ -699,6 +710,120 @@ def teacher_app(page):
         teacher_student_view(cls)
 
 
+# ---------------- Digital Auditor ----------------
+
+APP_DIR = pathlib.Path(globals().get("__file__", "app.py")).resolve().parent
+
+
+def digital_auditor_page(user):
+    st.title("🧪 Digital Auditor")
+    st.caption("Интерактивті тренажерлар · Интерактивные тренажёры")
+    is_student = user["role"] == "student"
+    my = tutor.trainer_results_df(store, student_id=user["id"]) if is_student else pd.DataFrame()
+    best = my.groupby("trainer")["percent"].max().to_dict() if not my.empty else {}
+    cols = st.columns(len(trainers.TRAINERS))
+    for col, t in zip(cols, trainers.TRAINERS):
+        with col:
+            with st.container(border=True):
+                active = st.session_state.get("trainer_open") == t["file"]
+                score = f"<br>🏅 Ең жақсы: <b>{best[t['file']]}%</b>" if t["file"] in best else ""
+                st.markdown(f"<div style='font-size:2rem'>{t['icon']}</div><b>{t['title']}</b><br>"
+                            f"<span style='opacity:.65;font-size:.85rem'>{t['subtitle']}</span>{score}",
+                            unsafe_allow_html=True)
+                st.button("▶️ Ашылған" if active else "Ашу / Открыть", key=f"tr_{t['file']}",
+                          type="primary" if active else "secondary", width="stretch",
+                          on_click=lambda f=t["file"]: st.session_state.update(trainer_open=f))
+    current = st.session_state.get("trainer_open")
+    if not current:
+        st.info("👆 Тақырыпты таңдаңыз · Выберите тему тренажёра")
+        trainer_history(my)
+        return
+    t = next(x for x in trainers.TRAINERS if x["file"] == current)
+    html, rel = trainers.load(t["file"], APP_DIR)
+    st.subheader(f"{t['icon']} {t['title']}")
+    if html is None:
+        st.error(f"Файл `{t['file']}` не найден в репозитории портала. Загрузите его в тот же репозиторий, "
+                 "где лежит app.py (в корень или в любую папку, например `trainers/`), и перезапустите приложение.")
+        return
+    c1, c2 = st.columns([3, 1])
+    min_h = c1.select_slider("Минимальная высота окна", [500, 650, 800, 1000, 1200], value=800, key="tr_height")
+    c2.download_button("⬇️ Скачать / открыть отдельно", html.encode("utf-8"), t["file"], "text/html",
+                       width="stretch")
+    if is_student:
+        st.caption("💾 Нәтижең автоматты түрде сенің профиліңе сақталады · Результат сохраняется в твой профиль автоматически")
+    else:
+        st.caption(f"Файл: `{rel}` · Результаты сохраняются только для учеников.")
+
+    value = trainer_component.get(t["file"], html)(min_height=min_h, key=f"trainer_{t['file']}", default=None)
+
+    if is_student and isinstance(value, dict) and value.get("total"):
+        sig = f"{value.get('attempt')}|{value.get('ts')}"
+        if st.session_state.get("trainer_saved_sig") != sig:
+            try:
+                tutor.save_trainer_result(store, user, t, value)
+                st.session_state.trainer_saved_sig = sig
+                st.toast(f"💾 Сақталды: {value['correct']}/{value['total']} ({value.get('percent')}%)")
+            except Exception as e:  # noqa: BLE001
+                st.error(f"Не удалось сохранить результат: {e}")
+        st.success(f"💾 Соңғы сақталған нәтиже: **{value['correct']}/{value['total']}** ({value.get('percent')}%)")
+
+    if is_student:
+        with st.expander("✍️ Нәтижені қолмен енгізу · Ввести результат вручную"):
+            st.caption("Если тренажёр не передал результат автоматически — введи то, что он показал.")
+            with st.form(f"manual_{t['file']}", clear_on_submit=True):
+                m1, m2 = st.columns(2)
+                correct = m1.number_input("Дұрыс жауаптар · Правильных", min_value=0, step=1, value=0)
+                total = m2.number_input("Барлығы · Всего", min_value=1, step=1, value=10)
+                note = st.text_input("Түсініктеме · Комментарий")
+                if st.form_submit_button("💾 Сақтау · Сохранить", type="primary"):
+                    if correct > total:
+                        st.error("Правильных не может быть больше, чем всего.")
+                    else:
+                        tutor.save_trainer_result(store, user, t, {"correct": correct, "total": total, "details": note,
+                                                                   "attempt": f"manual_{pd.Timestamp.now().value}"},
+                                                  source="manual")
+                        st.success("Сақталды!")
+        trainer_history(tutor.trainer_results_df(store, student_id=user["id"]))
+
+
+def trainer_history(df):
+    if df.empty:
+        return
+    st.markdown("#### 📈 Менің нәтижелерім · Мои результаты")
+    st.dataframe(tutor.trainer_summary(df), hide_index=True, width="stretch",
+                 column_config={"Лучший, %": st.column_config.ProgressColumn(min_value=0, max_value=100, format="%d%%")})
+    with st.expander("Все попытки"):
+        st.dataframe(trainer_attempts_table(df), hide_index=True, width="stretch")
+
+
+def trainer_attempts_table(df):
+    src = {"auto": "авто", "api": "тренажёр", "manual": "вручную"}
+    return pd.DataFrame({
+        "Дата": df["created_at"].dt.tz_convert("Asia/Almaty").dt.strftime("%Y-%m-%d %H:%M"),
+        "Ученик": df["student_name"], "Тренажёр": df["title"],
+        "Результат": df["correct"].astype(str) + "/" + df["total"].astype(str),
+        "%": df["percent"], "Минут": (df["seconds"] / 60).round(1),
+        "Источник": df["source"].map(src).fillna(df["source"]), "Детали": df["details"]})
+
+
+def class_trainer_section(cls):
+    df = tutor.trainer_results_df(store, class_id=cls["id"])
+    st.subheader("🧪 Digital Auditor: тренажёры класса")
+    if df.empty:
+        st.info("Ученики класса ещё не проходили тренажёры.")
+        return
+    pivot = df.pivot_table(index="student_name", columns="title", values="percent", aggfunc="max")
+    fig = px.imshow(pivot, text_auto=".0f", color_continuous_scale="RdYlGn", zmin=0, zmax=100, aspect="auto",
+                    title="Лучший результат ученика по каждому тренажёру (%)")
+    fig.update_layout(height=140 + 35 * len(pivot))
+    st.plotly_chart(fig, width="stretch")
+    with st.expander("Все попытки класса"):
+        table = trainer_attempts_table(df)
+        st.dataframe(table, hide_index=True, width="stretch")
+        st.download_button("⬇️ Скачать (CSV)", table.to_csv(index=False).encode("utf-8-sig"),
+                           f"trainers_{cls['name']}.csv", "text/csv")
+
+
 # ---------------- администратор ----------------
 
 def admin_users():
@@ -849,12 +974,13 @@ def main():
         st.markdown(f"## 🐍 PyMentor\n**{user['full_name']}**  \n{role_label}")
         if user["role"] == "admin":
             page = st.radio("Меню", ["👥 Пользователи", "🏫 Все классы", "📊 Класс", "🎯 Этапы", "👤 Ученики",
-                                     "📝 План урока", "💾 Данные", "🔑 Настройки"], key="menu")
+                                     "📝 План урока", "🧪 Digital Auditor", "💾 Данные", "🔑 Настройки"], key="menu")
         elif user["role"] == "teacher":
-            page = st.radio("Меню", ["🏫 Классы", "📊 Класс", "🎯 Этапы", "👤 Ученики", "📝 План урока", "💾 Данные"],
+            page = st.radio("Меню", ["🏫 Классы", "📊 Класс", "🎯 Этапы", "👤 Ученики", "📝 План урока", "🧪 Digital Auditor", "💾 Данные"],
                             key="menu")
         else:
-            page = st.radio("Меню", ["🏠 Мой прогресс", "🧩 Задания", "🏆 Достижения", "💬 Наставник"])
+            page = st.radio("Меню", ["🏠 Мой прогресс", "🧩 Задания", "🧪 Digital Auditor", "🏆 Достижения", "💬 Наставник"],
+                            key="menu")
         st.divider()
         st.caption(("🤖 ИИ: " + ai.provider) if ai.enabled else "📚 Офлайн-режим (без ключа ИИ)")
         st.caption(f"💾 {store.name}")
@@ -867,7 +993,9 @@ def main():
         if st.button("Выйти"):
             st.session_state.clear()
             st.rerun()
-    if user["role"] == "admin":
+    if page == "🧪 Digital Auditor":
+        digital_auditor_page(user)
+    elif user["role"] == "admin":
         admin_app(page)
     elif user["role"] == "teacher":
         teacher_app(page)

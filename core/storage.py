@@ -11,7 +11,7 @@ import threading
 import uuid
 from datetime import datetime, timezone
 
-COLLECTIONS = ["users", "classes", "tasks", "submissions", "achievements", "reports", "lessons"]
+COLLECTIONS = ["users", "classes", "tasks", "submissions", "achievements", "reports", "lessons", "trainer_results"]
 
 
 def now_iso() -> str:

@@ -171,3 +171,54 @@ def test_lessons_same_minute(tmp_path):
     b = lessons.save(store, None, t, "Циклы", "8", "Русский", "2", "ai")
     assert a["github_path"] != b["github_path"] or a["sort_key"] != b["sort_key"]
     assert lessons.list_all(store, None, t)[0][0]["id"] == b["id"]
+
+
+def test_trainers_find(tmp_path):
+    from core import trainers
+    (tmp_path / "trainers").mkdir()
+    (tmp_path / "sistemy_schisleniya.html").write_text("<h1>Санау</h1>", encoding="utf-8")
+    (tmp_path / "trainers" / "pygame_PRACTIKUM.html").write_text("<p>pg</p>", encoding="utf-8")
+    (tmp_path / ".git").mkdir()
+    (tmp_path / ".git" / "eki_olshem_massiv_practikum.html").write_text("x")
+    assert trainers.load("sistemy_schisleniya.html", tmp_path) == ("<h1>Санау</h1>", "sistemy_schisleniya.html")
+    assert trainers.load("PyGame_practikum.html", tmp_path)[1] == "trainers/pygame_PRACTIKUM.html"
+    assert trainers.load("eki_olshem_massiv_practikum.html", tmp_path) == (None, None)
+    assert len(trainers.TRAINERS) == 5
+
+
+def test_trainer_results(tmp_path):
+    from core import trainers
+    store = SQLiteStore(str(tmp_path / "tr.db"))
+    t, _ = auth.register(store, "teach", "secret1", "T", "teacher")
+    cls = store.insert("classes", {"name": "8А", "teacher_id": t["id"], "join_code": "TRN111"})
+    st, _ = auth.register(store, "aruzhan", "secret1", "Аружан", "student", class_code="TRN111")
+    other, _ = auth.register(store, "nurlan", "secret1", "Нұрлан", "student", class_code="TRN111")
+    tr = trainers.TRAINERS[0]
+    # одна попытка: промежуточный и финальный результат -> одна запись
+    tutor.save_trainer_result(store, st, tr, {"attempt": "a1", "correct": 3, "total": 10, "seconds": 30})
+    tutor.save_trainer_result(store, st, tr, {"attempt": "a1", "correct": 8, "total": 10, "seconds": 120})
+    tutor.save_trainer_result(store, st, tr, {"attempt": "a2", "correct": 10, "total": 10})
+    tutor.save_trainer_result(store, other, trainers.TRAINERS[1], {"attempt": "b1", "correct": 1, "total": 4}, source="manual")
+    mine = tutor.trainer_results_df(store, student_id=st["id"])
+    assert len(mine) == 2 and set(mine["student_id"]) == {st["id"]}
+    summ = tutor.trainer_summary(mine)
+    assert summ.iloc[0]["Попыток"] == 2 and summ.iloc[0]["Лучший, %"] == 100
+    assert len(tutor.trainer_results_df(store, class_id=cls["id"])) == 3
+    assert tutor.student_stats(store, st)["trainers"]["Санау жүйесі"]["best"] == 100
+    import pytest
+    with pytest.raises(ValueError):
+        tutor.save_trainer_result(store, st, tr, {"attempt": "x", "correct": 5, "total": 3})
+
+
+def test_bridge_inject():
+    import importlib.util, sys, types
+    if importlib.util.find_spec("streamlit") is None:  # без установленного streamlit — заглушка
+        v1 = types.SimpleNamespace(declare_component=lambda *a, **k: None)
+        sys.modules.setdefault("streamlit", types.ModuleType("streamlit"))
+        sys.modules.setdefault("streamlit.components", types.SimpleNamespace(v1=v1))
+        sys.modules.setdefault("streamlit.components.v1", v1)
+    from core.trainer_component import inject, BRIDGE
+    out = inject("<html><head><title>x</title><script>var a=1</script></head><body>b</body></html>")
+    assert out.index("PyMentor") < out.index("var a=1")
+    assert inject("<p>plain</p>").startswith(BRIDGE)
+    assert "<head>" in inject("<html><body>z</body></html>")

@@ -90,6 +90,8 @@ def student_stats(store, student) -> dict:
         "error_types": dict(errors.most_common(5)),
         "recent_mistakes": mistakes[-8:],
         "last_scores": [int(x) for x in df["score"].tail(10)] if not df.empty else [],
+        "trainers": {r["Тренажёр"]: {"best": int(r["Лучший, %"]), "attempts": int(r["Попыток"])}
+                     for _, r in trainer_summary(trainer_results_df(store, student_id=student["id"])).iterrows()},
     }
 
 
@@ -460,3 +462,45 @@ def skill_table(store, student_id):
         s, name = k.split(":", 1)
         rows[k] = {"Этап": int(s), "Навык": name, "Освоение, %": v}
     return pd.DataFrame(list(rows.values())).sort_values(["Этап", "Освоение, %"]) if rows else pd.DataFrame()
+
+
+# ---------------- Digital Auditor: результаты тренажёров ----------------
+
+def save_trainer_result(store, student, trainer: dict, value: dict, source=None):
+    """Одна запись на одну попытку (открытие тренажёра): при новых данных запись обновляется."""
+    from .storage import now_iso
+    attempt = str(value.get("attempt") or now_iso())
+    correct, total = int(value["correct"]), int(value["total"])
+    if total <= 0 or not 0 <= correct <= total:
+        raise ValueError("Неверный результат")
+    doc_id = f"tr_{student['id']}_{attempt}"
+    prev = store.get("trainer_results", doc_id)
+    doc = {"id": doc_id, "student_id": student["id"], "class_id": student.get("class_id"),
+           "student_name": student["full_name"], "trainer": trainer["file"], "title": trainer["title"],
+           "correct": correct, "total": total, "percent": round(100 * correct / total),
+           "details": str(value.get("details", ""))[:500], "source": source or value.get("source", "auto"),
+           "seconds": int(value.get("seconds") or 0), "attempt": attempt,
+           "created_at": (prev or {}).get("created_at") or now_iso(), "updated_at": now_iso()}
+    return store.insert("trainer_results", doc)
+
+
+def trainer_results_df(store, student_id=None, class_id=None) -> pd.DataFrame:
+    rows = (store.find("trainer_results", student_id=student_id) if student_id
+            else store.find("trainer_results", class_id=class_id) if class_id else store.all("trainer_results"))
+    cols = ["student_id", "student_name", "trainer", "title", "correct", "total", "percent", "source",
+            "seconds", "details", "created_at", "updated_at"]
+    df = pd.DataFrame(rows, columns=cols) if rows else pd.DataFrame(columns=cols)
+    if not df.empty:
+        df["created_at"] = pd.to_datetime(df["created_at"], utc=True, errors="coerce")
+        df = df.sort_values("created_at", ascending=False)
+    return df
+
+
+def trainer_summary(df: pd.DataFrame) -> pd.DataFrame:
+    """По каждому тренажёру: попытки, лучший и последний результат."""
+    if df.empty:
+        return pd.DataFrame()
+    g = df.groupby("title")
+    return pd.DataFrame({"Попыток": g.size(), "Лучший, %": g["percent"].max(),
+                         "Последний, %": df.sort_values("created_at").groupby("title")["percent"].last(),
+                         "Всего минут": (g["seconds"].sum() / 60).round(1)}).reset_index().rename(columns={"title": "Тренажёр"})
