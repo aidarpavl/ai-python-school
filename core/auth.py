@@ -25,6 +25,21 @@ def join_code() -> str:
     return "".join(random.choices(string.ascii_uppercase + string.digits, k=6))
 
 
+def unique_join_code(store) -> str:
+    while True:
+        code = join_code()
+        if not store.find("classes", join_code=code):
+            return code
+
+
+def create_class(store, name, teacher_id, language="Русский", age=""):
+    name = (name or "").strip()
+    if not name:
+        return None, "Укажите название класса."
+    return store.insert("classes", {"name": name, "teacher_id": teacher_id, "join_code": unique_join_code(store),
+                                    "language": language, "age": age or "школьники 12-17 лет"}), None
+
+
 def register(store, username, password, full_name, role, class_code=None, teacher_code=None,
              required_teacher_code=None):
     username = username.strip().lower()

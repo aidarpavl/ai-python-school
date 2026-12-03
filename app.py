@@ -48,7 +48,7 @@ CODE_VERSION = code_version()
 def get_store(version: str):
     fb = firebase_config(secret)
     if fb:
-        store_ = FirestoreStore(fb)
+        store_ = FirestoreStore(fb, database_id=secret("FIRESTORE_DATABASE", ""))
         store_.get("users", "_ping_")  # первое чтение: проверяем ключ и доступ сразу
         return store_
     return SQLiteStore(secret("DB_PATH", "school.db"))
@@ -63,7 +63,9 @@ try:
     store = get_store(CODE_VERSION)
 except Exception as _e:  # noqa: BLE001
     st.error("❌ Не удалось подключиться к Firebase. Проверьте ключ в Secrets "
-             "(FIREBASE_JSON или раздел [firebase]) и что база Firestore создана в консоли Firebase.\n\n"
+             "(FIREBASE_JSON или раздел [firebase]) и что база Firestore создана в консоли Firebase "
+             "(Databases & Storage → Firestore). Если ID базы не «(default)», укажите его в Secrets: "
+             "FIRESTORE_DATABASE = \"имя-базы\".\n\n"
              f"Подробности: {type(_e).__name__}: {str(_e)[:400]}")
     st.stop()
 ai = get_ai()
@@ -378,8 +380,7 @@ def teacher_classes(teacher):
         lang = c2.selectbox("Язык ИИ-наставника", tutor.LANGUAGES)
         age = c3.text_input("Возраст / класс", placeholder="8 класс, 14 лет")
         if c4.form_submit_button("Создать класс", type="primary") and name:
-            store.insert("classes", {"name": name, "teacher_id": teacher["id"], "join_code": auth.join_code(),
-                                     "language": lang, "age": age or "школьники 12-17 лет"})
+            auth.create_class(store, name, teacher["id"], lang, age)
             st.rerun()
     for cls in classes:
         students = store.find("users", class_id=cls["id"], role="student")
@@ -1024,8 +1025,11 @@ def admin_users():
         cur = next((k for k, v in cls_opts.items() if v == user.get("class_id")), "—")
         new_cls = st.selectbox("Класс ученика", list(cls_opts), index=list(cls_opts).index(cur))
         if st.button("Сохранить изменения"):
-            store.update("users", user["id"], {"role": new_role,
-                                               "class_id": cls_opts[new_cls] if new_role == "student" else None})
+            store.update("users", user["id"], {"role": new_role})
+            if new_role == "student" and cls_opts[new_cls]:
+                tutor.move_student(store, store.get("users", user["id"]), cls_opts[new_cls])
+            elif new_role != "student":
+                store.update("users", user["id"], {"class_id": None})
             st.success("Сохранено")
     with t3:
         st.warning("Удаляется аккаунт и все его задания, решения и достижения.")
@@ -1039,10 +1043,37 @@ def admin_users():
 
 def admin_classes():
     st.subheader("🏫 Все классы")
-    classes = store.all("classes")
     teachers = {u["id"]: u for u in store.find("users", role="teacher")}
+    admin = st.session_state.user
+
+    with st.expander("➕ Создать класс", expanded=not store.all("classes")):
+        with st.form("admin_new_class", clear_on_submit=True):
+            c1, c2 = st.columns(2)
+            name = c1.text_input("Название класса", placeholder="9 «Б», 2026–2027")
+            t_opts = {f"{t['full_name']} ({t['username']})": tid for tid, t in teachers.items()}
+            t_opts[f"Администратор — {admin['full_name']}"] = admin["id"]
+            teacher_label = c2.selectbox("Учитель класса", list(t_opts))
+            c3, c4 = st.columns(2)
+            lang = c3.selectbox("Язык ИИ-наставника", tutor.LANGUAGES)
+            age = c4.text_input("Возраст / класс", placeholder="9 класс, 15 лет")
+            if st.form_submit_button("Создать класс", type="primary"):
+                cls, err = auth.create_class(store, name, t_opts[teacher_label], lang, age)
+                if err:
+                    st.error(err)
+                else:
+                    st.session_state.new_class_code = (cls["name"], cls["join_code"])
+                    st.rerun()
+    if st.session_state.get("new_class_code"):
+        n, code = st.session_state.new_class_code
+        st.success(f"✅ Класс «{n}» создан. Код для регистрации учеников: **{code}**")
+        st.markdown(f"<div style='font-size:2.2rem;font-weight:700;letter-spacing:.3rem'>{code}</div>",
+                    unsafe_allow_html=True)
+        st.caption("Новые ученики: «Регистрация ученика» → вводят этот код. Ученики с аккаунтом: "
+                   "в меню слева «🏫 Вступить в класс по коду». Или переведите их ниже.")
+
+    classes = store.all("classes")
     if not classes:
-        st.info("Классов пока нет. Их создают учителя.")
+        st.info("Классов пока нет.")
         return
     rows = []
     for c in classes:
@@ -1061,6 +1092,26 @@ def admin_classes():
         st.plotly_chart(fig, width="stretch")
     st.download_button("⬇️ Скачать сводку (CSV)", summary.to_csv(index=False).encode("utf-8-sig"),
                        "school_summary.csv", "text/csv")
+    st.subheader("👥 Перевести учеников в другой класс")
+    st.caption("История ученика (задания, оценки, журнал, тренажёры, достижения) переносится вместе с ним.")
+    cl_all = {f"{c['name']} · {c['join_code']}": c for c in classes}
+    no_class = [u for u in store.find("users", role="student") if not u.get("class_id")
+                or u["class_id"] not in {c["id"] for c in classes}]
+    src_opts = list(cl_all) + (["— без класса —"] if no_class else [])
+    m1, m2 = st.columns(2)
+    src = m1.selectbox("Из класса", src_opts, key="mv_src")
+    dst = m2.selectbox("В класс", list(cl_all), index=len(cl_all) - 1, key="mv_dst")
+    pool = no_class if src == "— без класса —" else store.find("users", class_id=cl_all[src]["id"], role="student")
+    who = {f"{u['full_name']} ({u['username']})": u for u in sorted(pool, key=lambda u: u["full_name"])}
+    chosen = st.multiselect("Ученики", list(who), key="mv_who")
+    if st.button("Перевести", type="primary", disabled=not chosen):
+        if src != "— без класса —" and cl_all[src]["id"] == cl_all[dst]["id"]:
+            st.warning("Выберите другой класс.")
+        else:
+            for k in chosen:
+                tutor.move_student(store, who[k], cl_all[dst]["id"])
+            st.success(f"✅ Переведено учеников: {len(chosen)} → «{cl_all[dst]['name']}»")
+
     if teachers:
         st.subheader("🔁 Передать класс другому учителю")
         cl = {f"{c['name']} · {c['join_code']}": c for c in classes}
@@ -1080,7 +1131,8 @@ def admin_settings(admin):
     if st.button("🗄️ Проверить хранилище"):
         try:
             counts = {c: len(store.all(c)) for c in COLLECTIONS}
-            st.success(f"✅ {store.name}" + (f" · проект `{store.project_id}`" if getattr(store, "project_id", "") else ""))
+            st.success(f"✅ {store.name}" + (f" · проект `{store.project_id}`" if getattr(store, "project_id", "") else "")
+                       + (f" · база `{store.database_id}`" if getattr(store, "database_id", "") else ""))
             st.dataframe(pd.DataFrame([{"Коллекция": k, "Записей": v} for k, v in counts.items()]),
                          hide_index=True)
             if isinstance(store, FirestoreStore):
@@ -1166,6 +1218,19 @@ def main():
         st.divider()
         st.caption(("🤖 ИИ: " + ai.provider) if ai.enabled else "📚 Офлайн-режим (без ключа ИИ)")
         st.caption(f"💾 {store.name}")
+        if user["role"] == "student":
+            with st.expander("🏫 Вступить в класс по коду", expanded=not user.get("class_id")):
+                code = st.text_input("Код класса", key="join_code_input").strip().upper()
+                if st.button("Вступить"):
+                    found = store.find("classes", join_code=code)
+                    if not found:
+                        st.error("Класс с таким кодом не найден.")
+                    elif found[0]["id"] == user.get("class_id"):
+                        st.info("Вы уже в этом классе.")
+                    else:
+                        st.session_state.user, _ = tutor.move_student(store, user, found[0]["id"])
+                        st.success(f"Вы в классе «{found[0]['name']}»")
+                        st.rerun()
         if user["role"] != "admin":
             with st.expander("🔑 Сменить пароль"):
                 np1 = st.text_input("Новый пароль", type="password", key="own_pw")

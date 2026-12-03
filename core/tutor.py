@@ -530,3 +530,24 @@ def trainer_summary(df: pd.DataFrame) -> pd.DataFrame:
     return pd.DataFrame({"Попыток": g.size(), "Лучший, %": g["percent"].max(),
                          "Последний, %": df.sort_values("created_at").groupby("title")["percent"].last(),
                          "Всего минут": (g["seconds"].sum() / 60).round(1)}).reset_index().rename(columns={"title": "Тренажёр"})
+
+
+# ---------------- перевод ученика в другой класс ----------------
+
+def move_student(store, student, new_class_id):
+    """Переводит ученика вместе со всей историей: задания, решения, тренажёры, журнал, события."""
+    if student.get("class_id") == new_class_id:
+        return student, 0
+    moved = 0
+    for coll in ("tasks", "submissions", "trainer_results", "journal_events"):
+        for d in store.find(coll, student_id=student["id"]):
+            store.update(coll, d["id"], {"class_id": new_class_id})
+            moved += 1
+    for d in store.find("journal", student_id=student["id"]):
+        if d.get("type") == "grade":
+            store.update("journal", d["id"], {"class_id": new_class_id})
+            moved += 1
+    student = store.update("users", student["id"], {"class_id": new_class_id})
+    cls = store.get("classes", new_class_id)
+    journal.log_event(store, student, "stage", f"Переведён в класс «{cls['name'] if cls else new_class_id}»")
+    return student, moved

@@ -309,3 +309,34 @@ def test_firestore_store_full_flow():
     cfg = firebase_config(lambda k, d=None: {"firebase": {"project_id": "p2", "private_key": "X\\nY"}}.get(k, d))
     assert cfg["private_key"] == "X\nY"
     assert firebase_config(lambda k, d=None: d) is None
+
+
+def test_admin_create_class_and_move(tmp_path):
+    from datetime import date
+    from core import journal, trainers
+    store = SQLiteStore(str(tmp_path / "c.db"))
+    admin = auth.ensure_admin(store)
+    t, _ = auth.register(store, "teach", "secret1", "T", "teacher")
+    old, _ = auth.create_class(store, "8А", t["id"])
+    new, err = auth.create_class(store, "9Б 2026-2027", admin["id"], "Қазақша", "9 класс")
+    assert err is None and new["join_code"] != old["join_code"] and len(new["join_code"]) == 6
+    assert auth.create_class(store, "  ", t["id"])[1]
+    # новый ученик регистрируется прямо в новый класс
+    s_new, err = auth.register(store, "bota", "secret1", "Бота", "student", class_code=new["join_code"].lower())
+    assert s_new["class_id"] == new["id"]
+    # старый ученик с историей переводится
+    st, _ = auth.register(store, "arman", "secret1", "Арман", "student", class_code=old["join_code"])
+    ai = AIClient()
+    task = tutor.generate_task(store, ai, st)
+    sol = next(b["solution"] for b in OFFLINE_BANK[1] if b["title"] == task["title"])
+    tutor.submit(store, ai, st, task, sol)
+    tutor.save_trainer_result(store, st, trainers.TRAINERS[0], {"attempt": "m", "correct": 5, "total": 5})
+    st, moved = tutor.move_student(store, store.get("users", st["id"]), new["id"])
+    assert st["class_id"] == new["id"] and moved >= 4
+    for coll in ("tasks", "submissions", "trainer_results", "journal_events"):
+        assert all(d["class_id"] == new["id"] for d in store.find(coll, student_id=st["id"])), coll
+    d = date.fromisoformat(journal.today())
+    df, *_ = journal.grid(store, new["id"], d, d)
+    assert set(df["Оқушы / Ученик"]) == {"Бота", "Арман"} and df.at[st["id"], journal.today()] == "5"
+    assert len(tutor.class_matrix(store, new["id"])) == 2 and tutor.class_matrix(store, old["id"]).empty
+    assert tutor.move_student(store, st, new["id"])[1] == 0  # повторный перевод — ничего не делает

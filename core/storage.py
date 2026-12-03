@@ -96,13 +96,16 @@ class FirestoreStore:
     name = "Firebase Firestore"
     REFRESH_SEC = 1800
 
-    def __init__(self, service_account: dict, client=None):
+    def __init__(self, service_account: dict, client=None, database_id: str = ""):
         if client is None:
             import firebase_admin
             from firebase_admin import credentials, firestore
             if not firebase_admin._apps:
                 firebase_admin.initialize_app(credentials.Certificate(dict(service_account)))
-            client = firestore.client()
+            db_id = (database_id or "").strip()
+            # базу с именем, отличным от (default), указывают в secrets: FIRESTORE_DATABASE = "имя"
+            client = firestore.client(database_id=db_id) if db_id and db_id != "(default)" else firestore.client()
+        self.database_id = (database_id or "(default)").strip()
         self.db = client
         self.project_id = dict(service_account or {}).get("project_id", "")
         self._cache, self._loaded_at = {}, {}
