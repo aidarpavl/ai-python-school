@@ -16,7 +16,7 @@ from .storage import new_id, now_iso
 LOCAL_TZ = timezone(timedelta(hours=5))  # Казахстан, UTC+5
 GRADE_OPTIONS = ["", "5", "4", "3", "2", "н"]
 EVENT_KINDS = {"achievement": "🏆 Достижение", "task": "✅ Задача", "stage": "🚀 Этап",
-               "diagnostic": "🩺 Диагностика", "trainer": "🧪 Тренажёр", "grade": "📝 Оценка учителя"}
+               "diagnostic": "🩺 Диагностика", "trainer": "🧪 Тренажёр", "grade": "📝 Оценка учителя", "skip": "⏭️ Пропуск"}
 
 
 def today() -> str:

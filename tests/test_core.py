@@ -340,3 +340,27 @@ def test_admin_create_class_and_move(tmp_path):
     assert set(df["Оқушы / Ученик"]) == {"Бота", "Арман"} and df.at[st["id"], journal.today()] == "5"
     assert len(tutor.class_matrix(store, new["id"])) == 2 and tutor.class_matrix(store, old["id"]).empty
     assert tutor.move_student(store, st, new["id"])[1] == 0  # повторный перевод — ничего не делает
+
+
+def test_skip_task(tmp_path):
+    store = SQLiteStore(str(tmp_path / "s.db"))
+    t, _ = auth.register(store, "teach", "secret1", "T", "teacher")
+    cls, _ = auth.create_class(store, "7А", t["id"])
+    st, _ = auth.register(store, "zhan", "secret1", "Жан", "student", class_code=cls["join_code"])
+    ai = AIClient()
+    task = tutor.generate_task(store, ai, st)
+    tutor.submit(store, ai, st, task, task["starter_code"])        # неудачная попытка
+    subs_before = len(store.find("submissions", student_id=st["id"]))
+    task = store.get("tasks", task["id"])
+    new_task, st = tutor.skip_task(store, ai, st, task)
+    assert store.get("tasks", task["id"])["status"] == "skipped"
+    assert new_task["status"] == "assigned" and new_task["id"] != task["id"] and new_task["title"] != task["title"]
+    assert len(store.find("submissions", student_id=st["id"])) == subs_before   # баллы не снимаются
+    ev = store.get("journal_events", f"evk_{task['id']}")
+    assert ev["kind"] == "skip" and task["title"] in ev["text"]
+    assert st["review_queue"][0]["skill"] == task["skill"]
+    assert tutor.student_stats(store, st)["skipped_tasks"]
+    # навык пропущенного задания возвращается на повторение через задание
+    nxt = tutor.generate_task(store, ai, store.get("users", st["id"]))
+    assert nxt["skill"] == task["skill"] and nxt["is_review"] and nxt["stage"] == task["stage"]
+    assert store.get("users", st["id"])["review_queue"] == []

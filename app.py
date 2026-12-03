@@ -203,6 +203,18 @@ def student_task_page(student):
         st.success(f"🩺 Диагностика завершена. {d.get('comment', '')}")
         if d.get("weak_skills"):
             st.info("Навыки, которые подтянем: " + ", ".join(d["weak_skills"]))
+    sk = st.session_state.get("skipped_info")
+    if sk:
+        st.info(f"⏭️ Задание «{sk['title']}» пропущено. Ниже — следующее задание.")
+        if sk.get("solution"):
+            with st.expander(f"📖 Разбор пропущенного задания «{sk['title']}»"):
+                st.markdown(sk["description"])
+                st.markdown("**Один из правильных вариантов решения:**")
+                st.code(sk["solution"], language="python")
+                st.caption(f"Разбери решение построчно. Навык «{sk['skill']}» ещё встретится в следующих заданиях.")
+        if st.button("Понятно, скрыть", key="hide_skip"):
+            st.session_state.pop("skipped_info", None)
+            st.rerun()
     st.subheader(f"🧩 Задание · этап {stage_name(student.get('current_stage', 1))}")
     if not tasks:
         st.write("Активных заданий нет. ИИ составит новое задание по твоим результатам.")
@@ -252,6 +264,20 @@ def student_task_page(student):
     res = st.session_state.get("last_result")
     if res and res["task_id"] == task["id"]:
         show_result(res)
+
+    # кнопка «Пропустить» — после хотя бы одной неудачной попытки
+    if task.get("attempts", 0) >= 1 and task.get("status") == "assigned":
+        st.divider()
+        k1, k2 = st.columns([1.3, 3])
+        k2.caption("Не получается? Можно пропустить задание и перейти к следующему. Баллы не снимаются, "
+                   "а эту тему наставник даст повторить чуть позже. Учитель увидит пропуск.")
+        if k1.button("⏭️ Пропустить задание", key=f"skip_{task['id']}"):
+            with st.spinner("Пропускаю и составляю следующее задание…"):
+                new_task, st.session_state.user = tutor.skip_task(store, ai, student, task)
+            st.session_state.skipped_info = {"title": task["title"], "skill": task["skill"],
+                                             "description": task["description"], "solution": task.get("solution", "")}
+            st.session_state.pop("last_result", None)
+            st.rerun()
 
 
 def diagnostic_page(student):
@@ -407,10 +433,29 @@ def pick_class(teacher):
     else:
         classes = store.find("classes", teacher_id=teacher["id"])
     if not classes:
-        st.info("Сначала создайте класс в разделе «Классы».")
+        st.info("Сначала создайте класс в разделе «🏫 Классы»" +
+                (" или «🏫 Все классы»." if teacher["role"] == "admin" else "."))
         return None
-    names = {f"{c['name']} · {c['join_code']}": c for c in classes}
-    return names[st.sidebar.selectbox("Класс", list(names))]
+    classes = sorted(classes, key=lambda c: c["name"])
+    teachers = {u["id"]: u["full_name"] for u in store.all("users") if u["role"] in ("teacher", "admin")}
+    counts = {}
+    for u in store.find("users", role="student"):
+        counts[u.get("class_id")] = counts.get(u.get("class_id"), 0) + 1
+    labels, by_label = [], {}
+    for c in classes:
+        lab = f"{c['name']} · учеников: {counts.get(c['id'], 0)} · код {c['join_code']}"
+        if teacher["role"] == "admin":
+            lab += f" · {teachers.get(c['teacher_id'], '—')}"
+        labels.append(lab)
+        by_label[lab] = c
+    # выбор запоминается между страницами (Ученики, Журнал, Класс, Этапы)
+    saved = st.session_state.get("chosen_class_id")
+    idx = next((i for i, c in enumerate(classes) if c["id"] == saved), 0)
+    lab = st.selectbox("🏫 Выберите класс", labels, index=idx, key=f"class_pick_{st.session_state.get('menu', '')}")
+    cls = by_label[lab]
+    st.session_state.chosen_class_id = cls["id"]
+    st.divider()
+    return cls
 
 
 def teacher_class_analytics(cls):
@@ -486,12 +531,22 @@ def teacher_stage_analytics(cls):
 
 
 def teacher_student_view(cls):
-    students = store.find("users", class_id=cls["id"], role="student")
+    st.title(f"👤 Ученики класса {cls['name']}")
+    students = sorted(store.find("users", class_id=cls["id"], role="student"), key=lambda s: s["full_name"])
     if not students:
-        st.info("В классе нет учеников.")
+        st.info(f"В классе «{cls['name']}» нет учеников. Код для регистрации: `{cls['join_code']}`")
         return
+    rows = []
+    for s_ in students:
+        stats = tutor.student_stats(store, s_)
+        rows.append({"Ученик": s_["full_name"], "Логин": s_["username"], "Этап": stats["current_stage"],
+                     "Решено": stats["solved"], "Средний балл, %": stats["avg_score"], "XP": stats["xp"],
+                     "Тренажёров": len(stats.get("trainers", {})),
+                     "Диагностика": "✅" if s_.get("diagnosed", True) else "—"})
+    st.dataframe(pd.DataFrame(rows), hide_index=True, width="stretch",
+                 column_config={"Средний балл, %": st.column_config.ProgressColumn(min_value=0, max_value=100, format="%d%%")})
     names = {f"{s['full_name']} ({s['username']})": s for s in students}
-    student = names[st.selectbox("Ученик", list(names))]
+    student = names[st.selectbox("Ученик для подробного просмотра", list(names), key=f"stud_pick_{cls['id']}")]
     st.subheader(f"👤 {student['full_name']}")
     student_dashboard(student, for_teacher=True)
 
@@ -509,6 +564,13 @@ def teacher_student_view(cls):
                 st.markdown(tutor.student_report(store, ai, student))
         show_last_report("student", student["id"])
     with t2:
+        skipped = sorted((t for t in store.find("tasks", student_id=student["id"]) if t.get("status") == "skipped"),
+                         key=lambda t: t.get("skipped_at", ""), reverse=True)
+        if skipped:
+            st.warning(f"⏭️ Пропущено заданий: {len(skipped)}")
+            st.dataframe(pd.DataFrame([{"Дата": (t.get("skipped_at") or "")[:16].replace("T", " "), "Задание": t["title"],
+                                        "Этап": t["stage"], "Навык": t["skill"], "Попыток": t.get("attempts", 0)}
+                                       for t in skipped]), hide_index=True, width="stretch")
         subs = sorted(store.find("submissions", student_id=student["id"]), key=lambda x: x["created_at"], reverse=True)
         for sub in subs[:30]:
             icon = "✅" if sub["test_score"] >= 1 else "❌"

@@ -90,6 +90,8 @@ def student_stats(store, student) -> dict:
         "error_types": dict(errors.most_common(5)),
         "recent_mistakes": mistakes[-8:],
         "last_scores": [int(x) for x in df["score"].tail(10)] if not df.empty else [],
+        "skipped_tasks": [f"{t['title']} ({t.get('skill')})" for t in store.find("tasks", student_id=student["id"])
+                          if t.get("status") == "skipped"][-10:],
         "trainers": {r["Тренажёр"]: {"best": int(r["Лучший, %"]), "attempts": int(r["Попыток"])}
                      for _, r in trainer_summary(trainer_results_df(store, student_id=student["id"])).iterrows()},
     }
@@ -234,7 +236,17 @@ def pick_target(student, df):
 def generate_task(store, ai, student, teacher_note: str = ""):
     df = submissions_df(store, student_id=student["id"])
     difficulty = adapt_difficulty(student, df)
-    stage, skill, is_review = pick_target(student, df)
+    # очередь повторения пропущенных навыков: навык вернётся через 2 задания
+    student = store.get("users", student["id"]) or student
+    queue = [dict(q, wait=q.get("wait", 0) - 1) for q in student.get("review_queue", [])]
+    due = next((q for q in queue if q["wait"] <= 0), None)
+    if due:
+        queue.remove(due)
+        stage, skill, is_review = int(due["stage"]), due["skill"], True
+    else:
+        stage, skill, is_review = pick_target(student, df)
+    if student.get("review_queue") or queue:
+        store.update("users", student["id"], {"review_queue": queue})
     solved_titles = [t["title"] for t in store.find("tasks", student_id=student["id"])][-30:]
     task, source = None, "offline"
     if ai.enabled:
@@ -258,8 +270,15 @@ def generate_task(store, ai, student, teacher_note: str = ""):
                 task_error = str(e)
     if task is None:
         bank = OFFLINE_BANK[stage]
+        mine = store.find("tasks", student_id=student["id"])
+        solved = {t["title"] for t in mine if t.get("status") == "solved"}
+        active = {t["title"] for t in mine if t.get("status") == "assigned"}
         fresh = [t for t in bank if t["title"] not in solved_titles] or bank
-        task = dict(min(fresh, key=lambda t: (abs(t["difficulty"] - difficulty), t["skill"] != skill)))
+        # повтор навыка: можно снова дать нерешённое (в т.ч. пропущенное) задание на этот навык
+        retry = [t for t in bank if t["skill"] == skill and t["title"] not in solved and t["title"] not in active]
+        pool = [t for t in fresh if t["skill"] == skill] or (retry if is_review else []) or fresh
+        task = dict(min(pool, key=lambda t: (t["skill"] != skill, t["title"] in solved_titles,
+                                             abs(t["difficulty"] - difficulty))))
     doc = {
         "student_id": student["id"], "class_id": student.get("class_id"), "stage": stage,
         "skill": task.get("skill", skill), "difficulty": int(task.get("difficulty", difficulty)),
@@ -551,3 +570,21 @@ def move_student(store, student, new_class_id):
     cls = store.get("classes", new_class_id)
     journal.log_event(store, student, "stage", f"Переведён в класс «{cls['name'] if cls else new_class_id}»")
     return student, moved
+
+
+# ---------------- пропуск задания ----------------
+
+def skip_task(store, ai, student, task):
+    """Ученик не справился и пропускает задание: оно помечается «пропущено» (баллы не снимаются),
+    навык ставится в очередь повторения, событие пишется в журнал, сразу выдаётся следующее задание."""
+    from .storage import now_iso
+    store.update("tasks", task["id"], {"status": "skipped", "skipped_at": now_iso()})
+    queue = [q for q in (store.get("users", student["id"]) or student).get("review_queue", [])
+             if not (q["stage"] == task["stage"] and q["skill"] == task["skill"])]
+    queue.append({"stage": task["stage"], "skill": task["skill"], "wait": 2, "title": task["title"]})
+    student = store.update("users", student["id"], {"review_queue": queue[-5:]})
+    journal.log_event(store, student, "skip",
+                      f"Пропущено задание «{task['title']}» (навык: {task['skill']}, попыток: {task.get('attempts', 0)})",
+                      task.get("attempts", 0), event_id=f"evk_{task['id']}")
+    new_task = generate_task(store, ai, student)
+    return new_task, store.get("users", student["id"])
