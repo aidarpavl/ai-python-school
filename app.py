@@ -92,7 +92,18 @@ def stage_name(s):
 
 # ---------------- вход и регистрация ----------------
 
+AUTHOR = "Шайхимов Айдар Абылаевич"
+
+
+def author_note():
+    st.markdown(f"<div style='margin-top:1.2rem;font-size:.85rem;opacity:.75'>Автор: {AUTHOR}</div>",
+                unsafe_allow_html=True)
+
+
 def auth_page():
+    with st.sidebar:
+        st.markdown("## 🐍 PyMentor")
+        author_note()
     st.title("🐍 PyMentor")
     st.caption("Учебный портал: Python с персональным ИИ-наставником")
     c1, c2, c3 = st.columns(3)
@@ -1302,6 +1313,7 @@ def main():
         if st.button("Выйти"):
             st.session_state.clear()
             st.rerun()
+        author_note()
     if page == "🧪 Digital Auditor":
         digital_auditor_page(user)
     elif page == "📒 Журнал":
