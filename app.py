@@ -43,6 +43,30 @@ def code_version() -> str:
 
 CODE_VERSION = code_version()
 
+_CORE_ORDER = ["core.curriculum", "core.prompts", "core.storage", "core.checker", "core.ai", "core.auth",
+               "core.journal", "core.tutor", "core.trainers", "core.trainer_component", "core.lessons",
+               "core.pygame_lab"]
+
+
+@st.cache_resource
+def reload_core(version: str):
+    """После обновления файлов в GitHub Streamlit может держать в памяти старые модули core/*.
+    При каждой новой версии кода перезагружаем их (зависимости — первыми)."""
+    import importlib
+    import sys
+    for name in _CORE_ORDER:
+        if name in sys.modules:
+            importlib.reload(sys.modules[name])
+    return version
+
+
+reload_core(CODE_VERSION)
+from core import auth, journal, lessons, pygame_lab, trainer_component, trainers, tutor  # noqa: E402,F811
+from core.ai import AIClient  # noqa: E402,F811
+from core.curriculum import STAGES, PASS_MASTERY, MIN_SOLVED, starter_for  # noqa: E402,F811
+from core.storage import (COLLECTIONS, FirestoreStore, SQLiteStore, firebase_config,  # noqa: E402,F811
+                          github_backup, github_restore)
+
 
 @st.cache_resource
 def get_store(version: str):
@@ -1043,6 +1067,19 @@ def load_pygame_games(version: str):
     return games
 
 
+@st.cache_resource
+def _declare_pygame(path: str):
+    import streamlit.components.v1 as components
+    return components.declare_component("pm_pygame_runner", path=path)
+
+
+def pygame_component():
+    folder = APP_DIR / "core" / "pygame_runner"
+    if not (folder / "index.html").is_file():
+        return None
+    return _declare_pygame(str(folder))
+
+
 def pygame_page(user):
     st.subheader("🎮 Pygame ойын")
     st.caption("Төрт сурет — әрқайсысы спрайт. «▶ Қозғалту» батырмасын бас, ◀ / ▶ — жылдамдық. "
@@ -1057,7 +1094,12 @@ def pygame_page(user):
     tr = pygame_lab.transform(code)
     chk = st.session_state.get("pg_check")
 
-    value = trainer_component.pygame_runner()(
+    runner = pygame_component()
+    if runner is None:
+        st.error("Файл `core/pygame_runner/index.html` серверде табылмады. GitHub-қа архивтегі "
+                 "`core/pygame_runner` папкасын толығымен жүктеңіз, сосын Manage app → Reboot app.")
+        return
+    value = runner(
         games=games, student_code=tr["code"], student_has_tick=tr["has_tick"], student_error=tr["error"],
         check={"nonce": chk["nonce"], "code": chk["code_t"], "has_tick": chk["has_tick"]} if chk and not chk.get("done") else None,
         key="pygame_runner", default=None)
