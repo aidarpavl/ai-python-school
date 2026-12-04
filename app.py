@@ -1052,8 +1052,9 @@ def digital_auditor_page(user):
         trainer_history(tutor.trainer_results_df(store, student_id=user["id"]))
 
 
-@st.cache_data(show_spinner=False)
 def load_pygame_games(version: str):
+    """Без кэша: файлы ищутся заново при каждом открытии (4 небольших файла — это быстро).
+    Раньше кэш мог запомнить «файл не найден» и не видеть файлы, загруженные позже."""
     games = []
     for g in pygame_lab.GAMES:
         p = trainers.find_file(g["file"], APP_DIR)
