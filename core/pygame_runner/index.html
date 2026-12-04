@@ -1,0 +1,330 @@
+<!doctype html>
+<html lang="kk"><head><meta charset="utf-8">
+<script src="https://cdn.jsdelivr.net/pyodide/v0.27.2/full/pyodide.js"></script>
+<style>
+ body{font-family:-apple-system,"Segoe UI",Roboto,sans-serif;margin:0;color:#222;background:transparent}
+ #status{padding:8px 12px;border-radius:8px;background:#eef4ff;margin-bottom:10px;font-size:14px}
+ #status.ok{background:#e8f6ec} #status.err{background:#fdecec;color:#a00}
+ .grid{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:12px}
+ @media(max-width:720px){.grid{grid-template-columns:1fr}}
+ .card{border:1px solid #ddd;border-radius:12px;padding:10px;background:#fff}
+ .card h4{margin:0 0 2px;font-size:15px} .card p{margin:0 0 6px;font-size:12px;opacity:.7}
+ .view{width:100%;aspect-ratio:3/2;background:#f2f3f5;border-radius:8px;overflow:hidden;display:flex;align-items:center;justify-content:center;font-size:13px;color:#888;text-align:center}
+ .view img,.view canvas{width:100%;height:100%;object-fit:contain;display:block}
+ .btns{display:flex;gap:6px;margin-top:8px;flex-wrap:wrap}
+ button{border:1px solid #ccc;background:#fff;border-radius:8px;padding:6px 10px;cursor:pointer;font-size:13px}
+ button.primary{background:#ff4b4b;border-color:#ff4b4b;color:#fff}
+ button:disabled{opacity:.45;cursor:default}
+ .err{color:#b00020;white-space:pre-wrap;font:12px/1.4 monospace;margin-top:6px}
+ .live{outline:3px solid #ff4b4b;outline-offset:2px}
+</style></head><body>
+<div id="status">⏳ Pygame браузерге жүктелуде… Алғашқы рет 10–40 секунд кетуі мүмкін.</div>
+<div class="grid" id="grid"></div>
+<div class="card" id="card_student" style="margin-top:14px">
+  <h4>🧑‍💻 Менің кодым — нәтиже</h4>
+  <p>Төмендегі ұяшыққа кодыңды жаз (Ctrl+Enter — сақтау), содан кейін «▶ Іске қосу» немесе «✅ Тексеру».</p>
+  <div class="view" id="view_student">Кодты іске қосқанда нәтиже осында көрінеді</div>
+  <div class="btns">
+    <button class="primary" data-act="start" data-id="student" disabled>▶ Іске қосу</button>
+    <button data-act="stop" data-id="student" disabled>■ Тоқтату</button>
+    <button data-act="slower" data-id="student" disabled>◀ Баяу</button>
+    <button data-act="faster" data-id="student" disabled>Жылдам ▶</button>
+  </div>
+  <div class="err" id="err_student"></div>
+</div>
+<div style="display:none" id="holder"><canvas id="sdl" width="900" height="600"></canvas></div>
+
+<script type="text/x-python" id="rt">
+import asyncio, time
+import pygame
+
+class PMStop(Exception):
+    pass
+
+state = {}
+
+def reset(max_frames=0, has_tick=True):
+    state.clear()
+    state.update(stop=False, frames=0, max_frames=int(max_frames or 0), has_tick=bool(has_tick), fps=60,
+                 last=time.time(), sprites=0, updates=0, draws=0, flips=0)
+
+reset()
+
+def request_stop():
+    state["stop"] = True
+    try:
+        if pygame.get_init():
+            pygame.event.post(pygame.event.Event(pygame.QUIT))
+    except Exception:
+        pass
+
+def press(key_name):
+    try:
+        if pygame.get_init():
+            k = getattr(pygame, key_name)
+            pygame.event.post(pygame.event.Event(pygame.KEYDOWN, key=k, mod=0, unicode="", scancode=0))
+            pygame.event.post(pygame.event.Event(pygame.KEYUP, key=k, mod=0, unicode="", scancode=0))
+    except Exception:
+        pass
+
+async def _frame():
+    state["frames"] += 1
+    if state["stop"] or (state["max_frames"] and state["frames"] >= state["max_frames"]):
+        raise PMStop()
+    target = 1.0 / max(1, min(int(state.get("fps") or 60), 120))
+    wait = target - (time.time() - state["last"])
+    await asyncio.sleep(max(0.0, wait))
+    state["last"] = time.time()
+
+async def tick_on(ms=None):
+    await _frame()
+    return ms
+
+async def flip(_=None):
+    state["flips"] += 1
+    if not state["has_tick"]:
+        await _frame()
+
+class Clock:
+    """clock.tick() браузерді бөгемейді: күтуді tick_on() асинхронды жасайды."""
+    def __init__(self):
+        self._t = time.time(); self._dt = 0
+    def tick(self, framerate=0):
+        if framerate:
+            state["fps"] = framerate
+        now = time.time(); self._dt = int((now - self._t) * 1000); self._t = now
+        return self._dt
+    tick_busy_loop = tick
+    def get_time(self): return self._dt
+    def get_rawtime(self): return self._dt
+    def get_fps(self): return 1000.0 / self._dt if self._dt else 0.0
+
+pygame.time.Clock = Clock
+
+_fonts = {}
+def _sysfont(name=None, size=20, bold=False, italic=False, *a, **k):
+    key = (int(size), bool(bold), bool(italic))
+    if key not in _fonts:
+        f = pygame.font.Font(None, int(size))
+        f.set_bold(bool(bold)); f.set_italic(bool(italic))
+        _fonts[key] = f
+    return _fonts[key]
+pygame.font.SysFont = _sysfont
+
+try:
+    _S_init = pygame.sprite.Sprite.__init__
+    def _s_init(self, *a, **k):
+        state["sprites"] += 1
+        _S_init(self, *a, **k)
+    pygame.sprite.Sprite.__init__ = _s_init
+    _AG = pygame.sprite.AbstractGroup
+    _G_update, _G_draw = _AG.update, _AG.draw
+    def _g_update(self, *a, **k):
+        state["updates"] += 1
+        return _G_update(self, *a, **k)
+    def _g_draw(self, *a, **k):
+        state["draws"] += 1
+        return _G_draw(self, *a, **k)
+    _AG.update, _AG.draw = _g_update, _g_draw
+except Exception:
+    pass
+
+def cleanup():
+    _fonts.clear()
+    try:
+        pygame.quit()
+    except Exception:
+        pass
+
+def stats():
+    return {k: v for k, v in state.items() if k != "last"}
+</script>
+
+<script>
+let args = {}, pyodide = null, ready = false, loadError = null, booted = false, built = false;
+let current = null, userStarted = false, lastCheck = null, pendingCheck = null;
+const sdl = document.getElementById("sdl");
+const statusEl = document.getElementById("status");
+
+function send(type, data) { window.parent.postMessage(Object.assign({isStreamlitMessage: true, type: type}, data || {}), "*"); }
+function setValue(v) { send("streamlit:setComponentValue", {value: v, dataType: "json"}); }
+function fit() { send("streamlit:setFrameHeight", {height: document.documentElement.scrollHeight + 6}); }
+function status(text, cls) { statusEl.textContent = text; statusEl.className = cls || ""; fit(); }
+new ResizeObserver(fit).observe(document.body);
+
+window.addEventListener("message", function (e) {
+  const d = e.data || {};
+  if (d.type === "streamlit:render") { args = d.args || {}; onArgs(); }
+});
+send("streamlit:componentReady", {apiVersion: 1});
+
+function onArgs() {
+  if (!built) buildCards();
+  const err = document.getElementById("err_student");
+  if (args.student_error) err.textContent = "⚠️ " + args.student_error;
+  else if (err.dataset.kind !== "runtime") err.textContent = "";
+  updateButtons();
+  const chk = args.check;
+  if (chk && chk.nonce && chk.nonce !== lastCheck) {
+    lastCheck = chk.nonce; pendingCheck = chk;
+    if (ready || loadError) runPendingCheck();
+  }
+  if (!booted) { booted = true; boot(); }
+  fit();
+}
+
+function buildCards() {
+  built = true;
+  const grid = document.getElementById("grid");
+  grid.innerHTML = "";
+  (args.games || []).forEach(function (g, i) {
+    const c = document.createElement("div");
+    c.className = "card"; c.id = "card_" + i;
+    c.innerHTML = '<h4>' + g.icon + ' ' + g.title + '</h4><p>' + g.desc + '</p>' +
+      '<div class="view" id="view_' + i + '">' + (g.error ? '⚠️ ' + g.error : 'Сурет жүктелуде…') + '</div>' +
+      '<div class="btns">' +
+      '<button class="primary" data-act="start" data-id="' + i + '" disabled>▶ Қозғалту</button>' +
+      '<button data-act="stop" data-id="' + i + '" disabled>■ Тоқтату</button>' +
+      '<button data-act="slower" data-id="' + i + '" disabled>◀ Баяу</button>' +
+      '<button data-act="faster" data-id="' + i + '" disabled>Жылдам ▶</button></div>';
+    grid.appendChild(c);
+  });
+  document.body.addEventListener("click", onClick);
+}
+
+function codeFor(id) {
+  if (id === "student") return {code: args.student_code || "", has_tick: !!args.student_has_tick};
+  const g = (args.games || [])[+id] || {};
+  return {code: g.code || "", has_tick: !!g.has_tick};
+}
+
+function updateButtons() {
+  document.querySelectorAll("button[data-act]").forEach(function (b) {
+    const id = b.dataset.id, live = current && String(current.id) === id;
+    const hasCode = !!codeFor(id).code;
+    if (b.dataset.act === "start") b.disabled = !ready || !hasCode || live;
+    else b.disabled = !ready || !live;
+  });
+  document.querySelectorAll(".card").forEach(function (c) { c.classList.remove("live"); });
+  if (current) { const c = document.getElementById("card_" + current.id); if (c) c.classList.add("live"); }
+}
+
+async function onClick(e) {
+  const b = e.target.closest("button[data-act]");
+  if (!b || b.disabled) return;
+  const id = b.dataset.id, act = b.dataset.act;
+  if (act === "start") { userStarted = true; const c = codeFor(id); const err = await run(id, c.code, {hasTick: c.has_tick});
+    if (id === "student") showRuntimeError(err); }
+  else if (act === "stop") await stopCurrent();
+  else if (act === "faster") pyodide.runPython("import __pmrt__; __pmrt__.press('K_RIGHT')");
+  else if (act === "slower") pyodide.runPython("import __pmrt__; __pmrt__.press('K_LEFT')");
+}
+
+function showRuntimeError(err) {
+  const el = document.getElementById("err_student");
+  el.dataset.kind = err ? "runtime" : "";
+  el.textContent = err ? "❌ " + err : "";
+  fit();
+}
+
+function niceError(msg) {
+  const lines = String(msg).trim().split("\n");
+  let line = null, m; const re = /File "<exec>", line (\d+)/g;
+  while ((m = re.exec(msg))) line = m[1];
+  return (line ? line + "-жолда қате: " : "Қате: ") + lines[lines.length - 1];
+}
+
+async function stopCurrent() {
+  if (!current) return;
+  try { pyodide.runPython("import __pmrt__; __pmrt__.request_stop()"); } catch (e) {}
+  try { await current.promise; } catch (e) {}
+}
+
+async function run(id, code, opts) {
+  opts = opts || {};
+  await stopCurrent();
+  if (!code) return null;
+  pyodide.runPython("import __pmrt__; __pmrt__.reset(" + (opts.maxFrames || 0) + ", " + (opts.hasTick ? "True" : "False") + ")");
+  const view = document.getElementById("view_" + id);
+  view.innerHTML = ""; view.appendChild(sdl);
+  const ns = pyodide.toPy({});
+  ns.set("__name__", "__main__");
+  ns.set("_pmrt", pyodide.pyimport("__pmrt__"));
+  const p = (async function () {
+    let err = null;
+    try { await pyodide.runPythonAsync(code, {globals: ns, filename: "<exec>"}); }
+    catch (e) { const m = String((e && e.message) || e); if (!/PMStop|SystemExit/.test(m)) err = niceError(m); }
+    let shot = null;
+    try { shot = sdl.toDataURL(); } catch (e) {}
+    try { pyodide.runPython("import __pmrt__; __pmrt__.cleanup()"); } catch (e) {}
+    try { ns.destroy(); } catch (e) {}
+    if (shot) { const img = new Image(); img.src = shot; view.innerHTML = ""; view.appendChild(img); }
+    else { view.innerHTML = ""; }
+    return err;
+  })();
+  current = {id: id, promise: p};
+  updateButtons();
+  const err = await p;
+  if (current && current.promise === p) current = null;
+  updateButtons();
+  return err;
+}
+
+// --- кадр «хэші»: анимацияны анықтау үшін ---
+const tiny = document.createElement("canvas"); tiny.width = 24; tiny.height = 16;
+const tctx = tiny.getContext("2d", {willReadFrequently: true});
+function frameHash() {
+  try {
+    tctx.clearRect(0, 0, 24, 16); tctx.drawImage(sdl, 0, 0, 24, 16);
+    const d = tctx.getImageData(0, 0, 24, 16).data; let h = 0;
+    for (let i = 0; i < d.length; i += 4) h = (Math.imul(h, 31) + d[i] * 3 + d[i + 1] * 5 + d[i + 2] * 7) >>> 0;
+    return h;
+  } catch (e) { return null; }
+}
+
+async function runPendingCheck() {
+  const chk = pendingCheck; pendingCheck = null;
+  if (!chk) return;
+  if (loadError) { setValue({nonce: chk.nonce, load_error: loadError}); return; }
+  status("🔎 Код браузерде тексерілуде (≈3 секунд)…");
+  const hashes = new Set();
+  const timer = setInterval(function () { const h = frameHash(); if (h !== null) hashes.add(h); }, 200);
+  userStarted = true;
+  const err = await run("student", chk.code, {maxFrames: 150, hasTick: !!chk.has_tick});
+  clearInterval(timer);
+  let st = {};
+  try { st = JSON.parse(pyodide.runPython("import __pmrt__, json; json.dumps(__pmrt__.stats())")); } catch (e) {}
+  showRuntimeError(err);
+  status("✅ Тексеру аяқталды — нәтиже төменде.", "ok");
+  setValue({nonce: chk.nonce, error: err, distinct: hashes.size, frames: st.frames || 0,
+            sprites: st.sprites || 0, updates: st.updates || 0, draws: st.draws || 0, flips: st.flips || 0});
+}
+
+async function boot() {
+  try {
+    if (typeof loadPyodide === "undefined")
+      throw new Error("Pyodide жүктелмеді: интернет жоқ немесе cdn.jsdelivr.net мектеп желісінде бұғатталған.");
+    status("⏳ Python (Pyodide) жүктелуде…");
+    pyodide = await loadPyodide();
+    status("⏳ pygame жүктелуде…");
+    await pyodide.loadPackage("pygame-ce");
+    pyodide.canvas.setCanvas2D(sdl);
+    pyodide.FS.writeFile("/home/pyodide/__pmrt__.py", document.getElementById("rt").textContent);
+    pyodide.runPython("import sys; sys.path.insert(0, '/home/pyodide'); import __pmrt__");
+    ready = true;
+    status("✅ Дайын! Суреттің астындағы «▶ Қозғалту» батырмасын бас. ◀ / ▶ — жылдамдық.", "ok");
+    updateButtons();
+    if (pendingCheck) await runPendingCheck();
+    const games = args.games || [];
+    for (let i = 0; i < games.length; i++) {          // алдын ала қарау: әр суреттің алғашқы кадры
+      if (userStarted) break;
+      if (games[i].code) await run(String(i), games[i].code, {maxFrames: 4, hasTick: games[i].has_tick});
+    }
+  } catch (e) {
+    loadError = String((e && e.message) || e);
+    status("❌ " + loadError, "err");
+    if (pendingCheck) runPendingCheck();
+  }
+}
+</script>
+</body></html>

@@ -9,7 +9,7 @@ import streamlit as st
 import pathlib
 
 
-from core import auth, journal, lessons, trainer_component, trainers, tutor
+from core import auth, journal, lessons, pygame_lab, trainer_component, trainers, tutor
 from core.ai import AIClient
 from core.curriculum import STAGES, PASS_MASTERY, MIN_SOLVED, starter_for
 from core.storage import COLLECTIONS, FirestoreStore, SQLiteStore, firebase_config, github_backup, github_restore
@@ -954,6 +954,11 @@ APP_DIR = pathlib.Path(globals().get("__file__", "app.py")).resolve().parent
 
 def digital_auditor_page(user):
     st.title("🧪 Digital Auditor")
+    tab = st.radio("Бөлім", ["🧪 Тренажерлар", "🎮 Pygame ойын"], horizontal=True, key="da_tab",
+                   label_visibility="collapsed")
+    if tab == "🎮 Pygame ойын":
+        pygame_page(user)
+        return
     st.caption("Интерактивті тренажерлар · Интерактивные тренажёры")
     is_student = user["role"] == "student"
     my = tutor.trainer_results_df(store, student_id=user["id"]) if is_student else pd.DataFrame()
@@ -1021,6 +1026,119 @@ def digital_auditor_page(user):
                                                   source="manual")
                         st.success("Сақталды!")
         trainer_history(tutor.trainer_results_df(store, student_id=user["id"]))
+
+
+@st.cache_data(show_spinner=False)
+def load_pygame_games(version: str):
+    games = []
+    for g in pygame_lab.GAMES:
+        p = trainers.find_file(g["file"], APP_DIR)
+        item = {k: g[k] for k in ("icon", "title", "desc", "file")}
+        if p is None:
+            item.update(code="", has_tick=False, error=f"{g['file']} файлы репозиторийде табылмады")
+        else:
+            t = pygame_lab.transform(p.read_text(encoding="utf-8", errors="replace"))
+            item.update(code=t["code"], has_tick=t["has_tick"], error=t["error"])
+        games.append(item)
+    return games
+
+
+def pygame_page(user):
+    st.subheader("🎮 Pygame ойын")
+    st.caption("Төрт сурет — әрқайсысы спрайт. «▶ Қозғалту» батырмасын бас, ◀ / ▶ — жылдамдық. "
+               "Төменде өз кодыңды жаз: бағдарлама оны тексеріп, нәтижені профиліңе сақтайды.")
+    is_student = user["role"] == "student"
+    me = store.get("users", user["id"]) or user
+    if "pg_code" not in st.session_state:
+        st.session_state.pg_code = me.get("pygame_code") or pygame_lab.TEMPLATE
+
+    games = load_pygame_games(CODE_VERSION)
+    code = st.session_state.pg_code
+    tr = pygame_lab.transform(code)
+    chk = st.session_state.get("pg_check")
+
+    value = trainer_component.pygame_runner()(
+        games=games, student_code=tr["code"], student_has_tick=tr["has_tick"], student_error=tr["error"],
+        check={"nonce": chk["nonce"], "code": chk["code_t"], "has_tick": chk["has_tick"]} if chk and not chk.get("done") else None,
+        key="pygame_runner", default=None)
+
+    st.markdown("#### 🧑‍💻 Өз кодың")
+    st.text_area("Python / Pygame коды", key="pg_code", height=420, label_visibility="collapsed")
+    b1, b2, b3 = st.columns([1.2, 1.2, 3])
+    if b1.button("✅ Тексеру", type="primary"):
+        code = st.session_state.pg_code
+        static = pygame_lab.static_check(code)
+        t = pygame_lab.transform(code)
+        nonce = f"{pd.Timestamp.now().value}"
+        st.session_state.pg_check = {"nonce": nonce, "static": static, "code": code, "code_t": t["code"],
+                                     "has_tick": t["has_tick"], "done": False}
+        store.update("users", user["id"], {"pygame_code": code})
+        if not t["code"]:      # синтаксис қатесі — браузерде іске қоспаймыз
+            st.session_state.pg_check["dyn"] = {"error": t["error"], "distinct": 0}
+            finish_pygame_check(user, is_student)
+        st.rerun()
+    b2.button("↺ Үлгі код", on_click=lambda: st.session_state.update(pg_code=pygame_lab.TEMPLATE))
+    b3.caption("Кодты өзгерткен соң Ctrl+Enter бас (немесе ұяшықтан тыс жерді шерт), сосын жоғарыдағы "
+               "«▶ Іске қосу» немесе «✅ Тексеру».")
+
+    chk = st.session_state.get("pg_check")
+    if chk and not chk.get("done"):
+        if isinstance(value, dict) and value.get("nonce") == chk["nonce"]:
+            chk["dyn"] = value
+            finish_pygame_check(user, is_student)
+        else:
+            st.info("🔎 Код браузерде тексерілуде… (Pygame алғаш жүктелгенде ұзағырақ)")
+    chk = st.session_state.get("pg_check")
+    if chk and chk.get("done"):
+        show_pygame_result(chk)
+
+    if is_student:
+        hist = tutor.trainer_results_df(store, student_id=user["id"])
+        hist = hist[hist["trainer"] == pygame_lab.TRAINER["file"]] if not hist.empty else hist
+        if not hist.empty:
+            with st.expander(f"📈 Менің тексерулерім ({len(hist)})"):
+                st.dataframe(trainer_attempts_table(hist), hide_index=True, width="stretch")
+
+
+def finish_pygame_check(user, is_student):
+    chk = st.session_state.pg_check
+    res = pygame_lab.score(chk["static"], chk.get("dyn") or {})
+    chk.update(result=res, done=True)
+    if is_student and res["total"] and not chk["static"].get("error"):
+        # күніне бір жазба: ең жақсы нәтиже сақталады, тексеру саны санайды
+        attempt = f"pg_{journal.today()}"
+        prev = store.get("trainer_results", f"tr_{user['id']}_{attempt}")
+        checks = (prev or {}).get("checks", 0) + 1
+        if prev is None or res["percent"] >= prev.get("percent", 0):
+            failed = [label for _, label, ok in res["items"] if ok is False]
+            doc = tutor.save_trainer_result(store, user, pygame_lab.TRAINER, {
+                "attempt": attempt, "correct": res["passed"], "total": res["total"],
+                "details": ("Орындалмады: " + "; ".join(failed)) if failed else "Барлық талап орындалды"})
+            store.update("trainer_results", doc["id"], {"code": chk["code"][:20000], "checks": checks})
+            chk["saved"] = True
+        else:
+            store.update("trainer_results", prev["id"], {"checks": checks})
+            chk["saved_best"] = prev.get("percent")
+
+
+def show_pygame_result(chk):
+    res = chk["result"]
+    pct = res["percent"]
+    (st.success if pct >= 85 else st.warning if pct >= 50 else st.error)(
+        f"Нәтиже: **{res['passed']}/{res['total']}** ({pct}%)" + (" · 💾 профиліңе сақталды" if chk.get("saved") else "")
+        + (f" · бүгінгі ең жақсы нәтижең сақталған: {chk['saved_best']}%" if chk.get("saved_best") is not None else ""))
+    if chk["static"].get("error"):
+        st.caption("Синтаксис қатесі бар код бағаланбайды және сақталмайды — алдымен қатені түзет.")
+    dyn = chk.get("dyn") or {}
+    if dyn.get("load_error"):
+        st.caption("⚠️ Браузерде Pygame жүктелмеді, сондықтан тек код құрылымы тексерілді: " + dyn["load_error"])
+    elif dyn.get("error"):
+        st.error(dyn["error"])
+    rows = []
+    for key, label, ok in res["items"]:
+        rows.append({"": "✅" if ok else ("⏺" if ok is None else "❌"), "Талап": label,
+                     "Кеңес": "" if ok or ok is None else pygame_lab.HINTS.get(key, "")})
+    st.dataframe(pd.DataFrame(rows), hide_index=True, width="stretch")
 
 
 def trainer_history(df):

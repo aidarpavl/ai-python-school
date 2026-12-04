@@ -21,7 +21,8 @@ def find_file(name: str, base: pathlib.Path):
     if direct.is_file():
         return direct
     target = name.lower()
-    for p in base.rglob("*.html"):
+    suffix = pathlib.Path(name).suffix.lower() or ".html"
+    for p in base.rglob("*" + suffix):
         if p.name.lower() == target and not (set(p.relative_to(base).parts[:-1]) & SKIP_DIRS):
             return p
     return None

@@ -364,3 +364,33 @@ def test_skip_task(tmp_path):
     nxt = tutor.generate_task(store, ai, store.get("users", st["id"]))
     assert nxt["skill"] == task["skill"] and nxt["is_review"] and nxt["stage"] == task["stage"]
     assert store.get("users", st["id"])["review_queue"] == []
+
+
+def test_pygame_lab():
+    import pathlib
+    from core import pygame_lab as P
+    base = pathlib.Path(__file__).resolve().parent.parent / "pygame_games"
+    for g in P.GAMES:                                   # 4 сурет: бейімдеу + барлық талап
+        src = (base / g["file"]).read_text(encoding="utf-8")
+        t = P.transform(src)
+        assert t["error"] is None and t["has_tick"] and len(t["code"].split("\n")) == len(src.split("\n"))
+        assert all(v for k, v in P.static_check(src).items() if k != "error"), g["file"]
+    s = P.static_check(P.TEMPLATE)                      # үлгі: update бос -> қозғалыс жоқ
+    assert not s["update"] and not s["motion"] and s["sprite_class"] and s["loop"]
+    good = P.TEMPLATE.replace("        pass\n\n\nball", "        self.rect.x += self.speed\n        if self.rect.left > W:\n            self.rect.right = 0\n\n\nball")
+    sg = P.static_check(good)
+    assert all(v for k, v in sg.items() if k != "error")
+    r = P.score(sg, {"error": None, "distinct": 12, "sprites": 1, "updates": 140})
+    assert r["passed"] == r["total"] == 13 and r["percent"] == 100
+    r = P.score(sg, {"load_error": "offline"})          # браузер тексермесе — тек статика
+    assert r["total"] == 10 and not r["browser_checked"]
+    r = P.score(s, {"error": "5-жолда қате: NameError", "distinct": 1, "sprites": 1, "updates": 0})
+    assert r["passed"] == 8 and r["total"] == 13
+    bad = P.static_check("def f(:\n")
+    assert bad["error"] and P.transform("def f(:\n")["error"]
+    # ойын циклі функция ішінде + кириллица
+    t = P.transform("import pygame\nc = pygame.time.Clock()\ndef main():\n    s = 'Ойын'; c.tick(30)\nmain()\n")
+    assert t["error"] is None and "async def main" in t["code"] and "(await main())" in t["code"]
+    # ойын циклі update() ішінде — түсінікті қате
+    t = P.transform("import pygame\nclass A(pygame.sprite.Sprite):\n    def update(self):\n        pygame.display.flip()\n")
+    assert t["error"]

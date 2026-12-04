@@ -31,3 +31,15 @@ def get(file_name: str, html: str):
         (folder / "index.html").write_text(inject(html), encoding="utf-8")
         _CACHE[name] = components.declare_component(name, path=str(folder))
     return _CACHE[name]
+
+
+_PYGAME = None
+
+
+def pygame_runner():
+    """Компонент «Pygame ойын»: Pyodide + pygame-ce браузерде (core/pygame_runner/index.html)."""
+    global _PYGAME
+    if _PYGAME is None:
+        _PYGAME = components.declare_component(
+            "pm_pygame_runner", path=str(pathlib.Path(__file__).parent / "pygame_runner"))
+    return _PYGAME
